@@ -1,0 +1,24 @@
+[package]
+name = "pseudo-tg"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+kazik-tg = { path = "../kazik-tg" }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+axum.workspace = true
+tower-http.workspace = true
+tokio-stream.workspace = true
+futures.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+hex.workspace = true
+url.workspace = true
+uuid.workspace = true
+dotenvy.workspace = true
+rand.workspace = true

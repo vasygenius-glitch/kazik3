@@ -1,0 +1,10 @@
+pub const CURRENCY: &str = "сыроежек";
+pub const MIN_BET: i64 = 10;
+pub const SICK_MAX_BET: i64 = 1_000;
+pub const HOUSE_EDGE: f64 = 0.03;
+pub const RTP: f64 = 1.0 - HOUSE_EDGE;
+pub const TZ_OFFSET: i64 = 3 * 3600;
+pub const INIT_DATA_MAX_AGE: i64 = 24 * 3600;
+pub const MEMBER_CACHE_TTL: u64 = 600;
+pub const ONLINE_WINDOW: u64 = 45;
+pub const DUEL_TTL: u64 = 120;

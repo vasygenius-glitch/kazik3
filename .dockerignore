@@ -23,3 +23,6 @@ venv
 *.log
 *.zip
 *.gz
+rust_bot/target
+rust_bot/data
+*.exe

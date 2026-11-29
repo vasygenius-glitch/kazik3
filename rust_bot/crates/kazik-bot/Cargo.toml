@@ -1,0 +1,20 @@
+[package]
+name = "kazik-bot"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+kazik-tg = { path = "../kazik-tg" }
+kazik-db = { path = "../kazik-db" }
+kazik-core = { path = "../kazik-core" }
+tokio.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+axum.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+pseudo-tg = { path = "../pseudo-tg" }
+reqwest.workspace = true
+tempfile.workspace = true

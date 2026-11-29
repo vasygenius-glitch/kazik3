@@ -1,0 +1,9 @@
+target/
+data/
+logs/
+*.log
+*.tmp
+.env
+.env.*
+firebase-key.json
+*service-account*.json
