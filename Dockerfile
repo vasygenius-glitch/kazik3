@@ -1,5 +1,5 @@
 # Multi-stage Dockerfile for Kazik Rust Bot (Hugging Face Spaces compatible, port 7860)
-FROM rust:1.83-bookworm AS builder
+FROM rust:1-bookworm AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config \
