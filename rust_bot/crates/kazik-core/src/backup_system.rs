@@ -231,6 +231,7 @@ pub async fn restore_database(state: &AppState, backup_id: &str) -> Result<(), S
 
 pub async fn backup_database_task(state: Arc<AppState>) {
     info!("💾 Automatic database backup worker started.");
+    tokio::time::sleep(Duration::from_secs(300)).await;
     loop {
         if let Ok(backups) = state.db.list_collection(BACKUP_COLLECTION).await {
             let latest = backups
@@ -244,7 +245,7 @@ pub async fn backup_database_task(state: Arc<AppState>) {
                 }
             }
         }
-        tokio::time::sleep(Duration::from_secs(3600)).await;
+        tokio::time::sleep(Duration::from_secs(21_600)).await;
     }
 }
 

@@ -242,6 +242,9 @@ impl Database for FirestoreRestDb {
         if !resp.status().is_success() {
             let status = resp.status();
             let txt = resp.text().await.unwrap_or_default();
+            if status.as_u16() == 429 || status.is_server_error() {
+                tracing::error!("Firestore GET {path} failed ({status})");
+            }
             anyhow::bail!("Firestore GET {path} failed ({status}): {txt}");
         }
         let body: Value = resp.json().await?;

@@ -217,7 +217,7 @@ pub async fn run_message_middlewares(
             .is_some_and(|u| state.config.creator_ids.contains(&u.id));
         if !is_creator {
             let wl = state.get_whitelist(false).await;
-            if !wl.contains_key(&message.chat.id) {
+            if state.is_whitelist_loaded().await && !wl.contains_key(&message.chat.id) {
                 debug!("Chat {} not in whitelist", message.chat.id);
                 return false;
             }

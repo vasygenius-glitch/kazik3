@@ -84,6 +84,7 @@ pub struct UserManager {
     flush_lock: Mutex<()>,
     primary_chat_cache: DashMap<i64, i64>,
     known_chats_cache: DashMap<i64, Map<String, Value>>,
+    mapping_synced_at: DashMap<(i64, i64), (f64, String)>,
 }
 
 impl UserManager {
@@ -98,6 +99,7 @@ impl UserManager {
             flush_lock: Mutex::new(()),
             primary_chat_cache: DashMap::new(),
             known_chats_cache: DashMap::new(),
+            mapping_synced_at: DashMap::new(),
         }
     }
 
@@ -153,17 +155,28 @@ impl UserManager {
         if chat_id > 0 {
             return;
         }
+        let now = now_secs();
         let title = chat_title.unwrap_or("Группа").to_string();
         let known_snapshot = {
             let mut entry = self.known_chats_cache.entry(user_id).or_default();
             entry.insert(
                 chat_id.to_string(),
-                json!({ "title": title, "last_seen": now_secs() }),
+                json!({ "title": title, "last_seen": now }),
             );
             entry.clone()
         };
 
         self.primary_chat_cache.entry(user_id).or_insert(chat_id);
+
+        // Throttle Firestore user_mappings sync to once per 30 minutes per (user, chat)
+        // unless chat title changed, preventing massive Firestore read/write quota burn.
+        if let Some(prev) = self.mapping_synced_at.get(&(user_id, chat_id)) {
+            if now - prev.0 < 1800.0 && prev.1 == title {
+                return;
+            }
+        }
+        self.mapping_synced_at
+            .insert((user_id, chat_id), (now, title.clone()));
 
         let mgr = Arc::clone(self);
         tokio::spawn(async move {
@@ -173,7 +186,11 @@ impl UserManager {
                     .get("is_pinned")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
-                _ => false,
+                Ok(None) => false,
+                Err(e) => {
+                    debug!("Failed to read user mapping for {}: {}", user_id, e);
+                    return;
+                }
             };
             let mut update_data = Map::new();
             update_data.insert("known_chats".into(), Value::Object(known_snapshot));
@@ -191,6 +208,29 @@ impl UserManager {
                 debug!("Error saving user mapping for {}: {}", user_id, e);
             }
         });
+    }
+
+    /// Returns `(chat_id, user_id)` pairs currently in memory cache that have `scabies`
+    /// in their `diseases` map and `balance >= 50`. Zero Firestore reads.
+    pub async fn cached_scabies_candidates(&self) -> Vec<(i64, i64)> {
+        let guard = self.cache.lock().await;
+        let mut out = Vec::new();
+        for (&(cid, uid), entry) in guard.iter() {
+            let has_scabies = entry
+                .data
+                .get("diseases")
+                .and_then(|v| v.as_object())
+                .is_some_and(|m| m.contains_key("scabies"));
+            let bal = entry
+                .data
+                .get("balance")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            if has_scabies && bal >= 50 {
+                out.push((cid, uid));
+            }
+        }
+        out
     }
 
     pub fn resolve_chat_id(&self, chat_id: i64, user_id: i64) -> i64 {
@@ -488,7 +528,14 @@ impl UserManager {
         }
 
         let path = format!("chats/{cid}/users/{uid}");
-        if let Some(mut data) = self.db.get_doc(&path).await? {
+        let loaded = match self.db.get_doc(&path).await {
+            Ok(doc) => doc,
+            Err(e) => {
+                warn!("get_user_data({cid}, {uid}) failed: {e}");
+                return Err(e);
+            }
+        };
+        if let Some(mut data) = loaded {
             let mut updates = Map::new();
             if let Some(name) = full_name.filter(|s| !s.is_empty()) {
                 if data.get("full_name").and_then(|v| v.as_str()) != Some(name) {

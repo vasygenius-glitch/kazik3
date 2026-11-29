@@ -41,19 +41,21 @@ fn parse_chats(raw: Option<&Value>) -> BTreeSet<i64> {
 async fn ensure_loaded(state: &AppState) -> (BTreeSet<i64>, bool) {
     let mut guard = state.spy_state.lock().await;
     if !guard.is_valid() {
-        let data = state
-            .db
-            .get_doc("bot_settings/spy_chats")
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| json!({}));
-        guard.chats = Some(parse_chats(data.get("chats")));
-        guard.spy_all = data
-            .get("spy_all")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        guard.loaded_at = Some(Instant::now());
+        match state.db.get_doc("bot_settings/spy_chats").await {
+            Ok(opt) => {
+                let data = opt.unwrap_or_else(|| json!({}));
+                guard.chats = Some(parse_chats(data.get("chats")));
+                guard.spy_all = data
+                    .get("spy_all")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                guard.loaded_at = Some(Instant::now());
+            }
+            Err(e) => {
+                warn!("spy_chats DB error (keeping previous cache): {e}");
+                guard.loaded_at = Some(Instant::now());
+            }
+        }
     }
     (guard.chats.clone().unwrap_or_default(), guard.spy_all)
 }

@@ -188,29 +188,26 @@ pub async fn cmd_top(state: &AppState, bot: &BotClient, message: &Message, raw_a
 }
 
 async fn process_scabies_drain(state: &AppState) {
-    let chats = state.db.list_collection("chats").await.unwrap_or_default();
-    for (cid_str, _) in chats {
-        let Ok(cid) = cid_str.parse::<i64>() else { continue };
-        let users = state
-            .db
-            .list_collection(&format!("chats/{cid_str}/users"))
-            .await
-            .unwrap_or_default();
-        for (uid_str, u_data) in users {
-            let has_scabies = u_data
-                .get("diseases")
-                .and_then(|v| v.as_object())
-                .is_some_and(|m| m.contains_key("scabies"));
-            if !has_scabies {
-                continue;
-            }
-            let Ok(uid) = uid_str.parse::<i64>() else { continue };
-            let active = get_active_diseases(&state.db, &state.cache, &state.user_mgr, cid, uid, Some(&u_data)).await;
-            if active.iter().any(|d| d == "scabies")
-                && u_data.get("balance").and_then(|v| v.as_i64()).unwrap_or(0) >= 50
-            {
-                let _ = state.user_mgr.update_user_balance(cid, uid, -50, None).await;
-            }
+    // Process only active/cached users in memory to avoid scanning all 150+ chats
+    // every 10 minutes and exhausting Firestore daily read quota.
+    let candidates = state.user_mgr.cached_scabies_candidates().await;
+    for (cid, uid) in candidates {
+        let Ok(u_data) = state.user_mgr.get_user_data(cid, uid, None, None).await else {
+            continue;
+        };
+        let active = get_active_diseases(
+            &state.db,
+            &state.cache,
+            &state.user_mgr,
+            cid,
+            uid,
+            Some(&u_data),
+        )
+        .await;
+        if active.iter().any(|d| d == "scabies")
+            && u_data.get("balance").and_then(|v| v.as_i64()).unwrap_or(0) >= 50
+        {
+            let _ = state.user_mgr.update_user_balance(cid, uid, -50, None).await;
         }
     }
 }
@@ -245,7 +242,7 @@ async fn process_daily_bank_cycle(state: &AppState) {
         }
 
         // Deposit interest
-        for (uid_str, u_data) in users {
+        for (uid_str, u_data) in &users {
             let Ok(uid) = uid_str.parse::<i64>() else { continue };
             let deposit = u_data.get("bank_deposit").and_then(|v| v.as_i64()).unwrap_or(0);
             if deposit <= 0 {
@@ -287,18 +284,13 @@ async fn process_daily_bank_cycle(state: &AppState) {
             }
         }
 
-        // Daily banker subsidies + bankruptcy + 5M license tax
-        let all_users = state
-            .db
-            .list_collection(&format!("chats/{cid_str}/users"))
-            .await
-            .unwrap_or_default();
-        for (uid_str, u_data) in all_users {
+        // Daily banker subsidies + bankruptcy + 5M license tax (reuses already fetched `users`)
+        for (uid_str, u_data) in &users {
             if !u_data.get("is_banker").and_then(|v| v.as_bool()).unwrap_or(false) {
                 continue;
             }
             let Ok(banker_uid) = uid_str.parse::<i64>() else { continue };
-            let Some(b_data) = banks_map.get(&uid_str) else { continue };
+            let Some(b_data) = banks_map.get(uid_str.as_str()) else { continue };
             let b_name = b_data
                 .get("name")
                 .and_then(|v| v.as_str())

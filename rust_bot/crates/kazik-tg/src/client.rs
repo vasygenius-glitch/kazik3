@@ -318,6 +318,12 @@ impl BotClient {
                 last_err = Some(err);
                 continue;
             }
+            if method != "getUpdates"
+                && !description.contains("message is not modified")
+                && !description.contains("query is too old")
+            {
+                warn!("Telegram API {} failed: {}", method, err);
+            }
             return Err(err);
         }
 

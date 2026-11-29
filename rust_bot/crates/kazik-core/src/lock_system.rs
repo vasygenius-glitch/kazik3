@@ -10,18 +10,26 @@ pub async fn get_locked_chats(state: &AppState) -> Vec<i64> {
         }
     }
     let mut out = Vec::new();
-    if let Ok(Some(doc)) = state.db.get_doc("bot_settings/locked").await {
-        if let Some(arr) = doc.get("chats").and_then(|v| v.as_array()) {
-            for item in arr {
-                if let Some(cid) = item.as_i64().or_else(|| item.as_str().and_then(|s| s.parse().ok())) {
-                    if !out.contains(&cid) {
-                        out.push(cid);
+    match state.db.get_doc("bot_settings/locked").await {
+        Ok(Some(doc)) => {
+            if let Some(arr) = doc.get("chats").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(cid) = item.as_i64().or_else(|| item.as_str().and_then(|s| s.parse().ok())) {
+                        if !out.contains(&cid) {
+                            out.push(cid);
+                        }
                     }
                 }
             }
+            *state.locked_chats_cache.lock().await = Some(out.clone());
+        }
+        Ok(None) => {
+            *state.locked_chats_cache.lock().await = Some(out.clone());
+        }
+        Err(e) => {
+            tracing::warn!("get_locked_chats DB error (not caching): {e}");
         }
     }
-    *state.locked_chats_cache.lock().await = Some(out.clone());
     out
 }
 

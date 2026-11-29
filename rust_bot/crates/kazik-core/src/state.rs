@@ -452,6 +452,10 @@ impl AppState {
         true
     }
 
+    pub async fn is_whitelist_loaded(&self) -> bool {
+        self.whitelist_cache.lock().await.is_some()
+    }
+
     pub async fn get_whitelist(&self, force_reload: bool) -> std::collections::HashMap<i64, String> {
         let mut guard = self.whitelist_cache.lock().await;
         if !force_reload {
@@ -460,29 +464,43 @@ impl AppState {
             }
         }
         let mut map = std::collections::HashMap::new();
-        if let Ok(Some(doc)) = self.db.get_doc("bot_settings/whitelist").await {
-            if let Some(allowed) = doc.get("allowed_chats") {
-                if let Some(obj) = allowed.as_object() {
-                    for (k, v) in obj {
-                        if let Ok(cid) = k.trim().parse::<i64>() {
-                            map.insert(cid, v.as_str().unwrap_or("Unknown Group").to_string());
+        match self.db.get_doc("bot_settings/whitelist").await {
+            Ok(Some(doc)) => {
+                if let Some(allowed) = doc.get("allowed_chats") {
+                    if let Some(obj) = allowed.as_object() {
+                        for (k, v) in obj {
+                            if let Ok(cid) = k.trim().parse::<i64>() {
+                                map.insert(cid, v.as_str().unwrap_or("Unknown Group").to_string());
+                            }
                         }
-                    }
-                } else if let Some(arr) = allowed.as_array() {
-                    for k in arr {
-                        if let Some(cid) = k.as_i64().or_else(|| k.as_str().and_then(|s| s.parse().ok())) {
-                            map.insert(cid, "Unknown Group".to_string());
+                    } else if let Some(arr) = allowed.as_array() {
+                        for k in arr {
+                            if let Some(cid) = k.as_i64().or_else(|| k.as_str().and_then(|s| s.parse().ok())) {
+                                map.insert(cid, "Unknown Group".to_string());
+                            }
                         }
                     }
                 }
+                *guard = Some(map.clone());
+                map
+            }
+            Ok(None) => {
+                *guard = Some(map.clone());
+                map
+            }
+            Err(e) => {
+                tracing::warn!("get_whitelist DB error (keeping previous cache): {e}");
+                guard.clone().unwrap_or_default()
             }
         }
-        *guard = Some(map.clone());
-        map
     }
 
     pub async fn add_to_whitelist(&self, chat_id: i64, chat_title: &str) -> bool {
         let mut wl = self.get_whitelist(false).await;
+        // Never overwrite bot_settings/whitelist if initial load from DB failed!
+        if !self.is_whitelist_loaded().await {
+            return false;
+        }
         let title = if chat_title.trim().is_empty() {
             "Unknown Group".to_string()
         } else {
@@ -491,18 +509,16 @@ impl AppState {
         if wl.get(&chat_id) == Some(&title) {
             return false;
         }
-        wl.insert(chat_id, title);
-        *self.whitelist_cache.lock().await = Some(wl.clone());
-        let mut save_obj = serde_json::Map::new();
-        for (k, v) in wl {
-            save_obj.insert(k.to_string(), Value::String(v));
-        }
+        wl.insert(chat_id, title.clone());
+        *self.whitelist_cache.lock().await = Some(wl);
+        let mut patch = serde_json::Map::new();
+        patch.insert(chat_id.to_string(), Value::String(title));
         let _ = self
             .db
             .set_doc(
                 "bot_settings/whitelist",
-                serde_json::json!({ "allowed_chats": save_obj }),
-                false,
+                serde_json::json!({ "allowed_chats": patch }),
+                true,
             )
             .await;
         true
