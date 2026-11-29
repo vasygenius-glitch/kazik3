@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -328,6 +329,8 @@ pub struct AppState {
     pub v2_handles: HandleStore,
     pub v2_limiter: RateLimiter,
     pub whitelist_cache: Mutex<Option<std::collections::HashMap<i64, String>>>,
+    pub banned_chats_cache: Mutex<Option<HashSet<i64>>>,
+    pub bank_locks: DashMap<(i64, i64), Arc<Mutex<()>>>,
     pub y1337o_lock: Mutex<Y1337oBlockState>,
     pub log_buffer: std::sync::Mutex<Vec<String>>,
     pub log_chat_id_cache: Mutex<Option<i64>>,
@@ -414,6 +417,8 @@ impl AppState {
             v2_handles: HandleStore::new(),
             v2_limiter: RateLimiter::new(45, 5.0),
             whitelist_cache: Mutex::new(None),
+            banned_chats_cache: Mutex::new(None),
+            bank_locks: DashMap::new(),
             y1337o_lock: Mutex::new(Y1337oBlockState::default()),
             log_buffer: std::sync::Mutex::new(Vec::new()),
             log_chat_id_cache: Mutex::new(None),
@@ -432,14 +437,21 @@ impl AppState {
     }
 
     pub async fn remove_from_whitelist(&self, chat_id: i64) -> bool {
-        let mut wl = self.get_whitelist(false).await;
+        let mut guard = self.whitelist_cache.lock().await;
+        if guard.is_none() {
+            drop(guard);
+            let _ = self.get_whitelist(false).await;
+            guard = self.whitelist_cache.lock().await;
+        }
+        let Some(wl) = guard.as_mut() else {
+            return false;
+        };
         if wl.remove(&chat_id).is_none() {
             return false;
         }
-        *self.whitelist_cache.lock().await = Some(wl.clone());
         let mut save_obj = serde_json::Map::new();
-        for (k, v) in wl {
-            save_obj.insert(k.to_string(), Value::String(v));
+        for (k, v) in wl.iter() {
+            save_obj.insert(k.to_string(), Value::String(v.clone()));
         }
         let _ = self
             .db
@@ -496,11 +508,14 @@ impl AppState {
     }
 
     pub async fn add_to_whitelist(&self, chat_id: i64, chat_title: &str) -> bool {
-        let mut wl = self.get_whitelist(false).await;
-        // Never overwrite bot_settings/whitelist if initial load from DB failed!
         if !self.is_whitelist_loaded().await {
-            return false;
+            let _ = self.get_whitelist(false).await;
         }
+        let mut guard = self.whitelist_cache.lock().await;
+        let Some(wl) = guard.as_mut() else {
+            // Never overwrite bot_settings/whitelist if initial load from DB failed!
+            return false;
+        };
         let title = if chat_title.trim().is_empty() {
             "Unknown Group".to_string()
         } else {
@@ -509,18 +524,147 @@ impl AppState {
         if wl.get(&chat_id) == Some(&title) {
             return false;
         }
-        wl.insert(chat_id, title.clone());
-        *self.whitelist_cache.lock().await = Some(wl);
-        let mut patch = serde_json::Map::new();
-        patch.insert(chat_id.to_string(), Value::String(title));
+        wl.insert(chat_id, title);
+        // Serialize the FULL allowed_chats map so Firestore never wipes existing chats.
+        let mut save_obj = serde_json::Map::new();
+        for (k, v) in wl.iter() {
+            save_obj.insert(k.to_string(), Value::String(v.clone()));
+        }
         let _ = self
             .db
             .set_doc(
                 "bot_settings/whitelist",
-                serde_json::json!({ "allowed_chats": patch }),
-                true,
+                serde_json::json!({ "allowed_chats": save_obj }),
+                false,
             )
             .await;
         true
+    }
+
+    pub async fn get_banned_chats(&self, force_reload: bool) -> HashSet<i64> {
+        let mut guard = self.banned_chats_cache.lock().await;
+        if !force_reload {
+            if let Some(set) = &*guard {
+                return set.clone();
+            }
+        }
+        let mut set = HashSet::new();
+        match self.db.get_doc("bot_settings/banned_chats").await {
+            Ok(Some(doc)) => {
+                if let Some(arr) = doc.get("chats").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        if let Some(cid) = item
+                            .as_i64()
+                            .or_else(|| item.as_str().and_then(|s| s.parse().ok()))
+                        {
+                            set.insert(cid);
+                        }
+                    }
+                }
+                *guard = Some(set.clone());
+                set
+            }
+            Ok(None) => {
+                *guard = Some(set.clone());
+                set
+            }
+            Err(e) => {
+                tracing::warn!("get_banned_chats DB error (keeping previous cache): {e}");
+                guard.clone().unwrap_or_default()
+            }
+        }
+    }
+
+    pub async fn ban_chat(&self, chat_id: i64) -> bool {
+        let _ = self.get_banned_chats(false).await;
+        let mut guard = self.banned_chats_cache.lock().await;
+        let Some(set) = guard.as_mut() else {
+            return false;
+        };
+        if !set.insert(chat_id) {
+            drop(guard);
+            let _ = self.remove_from_whitelist(chat_id).await;
+            return false;
+        }
+        let arr: Vec<Value> = set.iter().map(|c| serde_json::json!(c)).collect();
+        let _ = self
+            .db
+            .set_doc(
+                "bot_settings/banned_chats",
+                serde_json::json!({ "chats": arr }),
+                false,
+            )
+            .await;
+        drop(guard);
+        let _ = self.remove_from_whitelist(chat_id).await;
+        true
+    }
+
+    pub async fn unban_chat(&self, chat_id: i64) -> bool {
+        let _ = self.get_banned_chats(false).await;
+        let mut guard = self.banned_chats_cache.lock().await;
+        let Some(set) = guard.as_mut() else {
+            return false;
+        };
+        if !set.remove(&chat_id) {
+            return false;
+        }
+        let arr: Vec<Value> = set.iter().map(|c| serde_json::json!(c)).collect();
+        let _ = self
+            .db
+            .set_doc(
+                "bot_settings/banned_chats",
+                serde_json::json!({ "chats": arr }),
+                false,
+            )
+            .await;
+        true
+    }
+
+    pub fn get_bank_lock(&self, chat_id: i64, banker_id: i64) -> Arc<Mutex<()>> {
+        self.bank_locks
+            .entry((chat_id, banker_id))
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    pub fn sweep_stale_maps(&self) {
+        let now = kazik_db::user_manager::now_secs();
+        let stale_promo: Vec<String> = self
+            .promo_locks
+            .iter()
+            .filter(|e| Arc::strong_count(e.value()) == 1 && e.value().try_lock().is_ok())
+            .map(|e| e.key().clone())
+            .collect();
+        for k in stale_promo {
+            self.promo_locks
+                .remove_if(&k, |_, v| Arc::strong_count(v) == 1 && v.try_lock().is_ok());
+        }
+        self.lock_spam_cache.retain(|_, ts| now - *ts < 300.0);
+        self.admin_confirmations.retain(|_, (_, ts)| now - *ts < 600.0);
+        self.cups_cooldowns.retain(|_, ts| now - *ts < 300.0);
+        self.card_cooldowns.retain(|_, ts| now - *ts < 3600.0);
+        self.active_deals.retain(|_, _| self.active_deals.len() < 2000);
+        self.active_escorts.retain(|_, _| self.active_escorts.len() < 2000);
+        self.active_clan_invites
+            .retain(|_, _| self.active_clan_invites.len() < 2000);
+        self.active_clan_raids.retain(|_, ts| now - *ts < 7200.0);
+        self.active_work_games.retain(|_, g| now <= g.expires_at);
+        self.active_crime_games.retain(|_, g| now <= g.expires_at);
+        self.active_bj_games
+            .retain(|_, _| self.active_bj_games.len() < 2000);
+        self.active_duels.retain(|_, d| d.active || d.bet >= 0);
+        if self.bank_locks.len() > 2000 {
+            let bkeys: Vec<(i64, i64)> = self
+                .bank_locks
+                .iter()
+                .filter(|e| Arc::strong_count(e.value()) == 1 && e.value().try_lock().is_ok())
+                .map(|e| *e.key())
+                .collect();
+            for k in bkeys {
+                self.bank_locks
+                    .remove_if(&k, |_, v| Arc::strong_count(v) == 1 && v.try_lock().is_ok());
+            }
+        }
     }
 }

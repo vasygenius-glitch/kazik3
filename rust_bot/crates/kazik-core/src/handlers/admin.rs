@@ -96,6 +96,12 @@ pub async fn cmd_mute(state: &AppState, bot: &BotClient, message: &Message, raw_
 
     let tokens: Vec<&str> = raw_args.split_whitespace().collect();
     let minutes = tokens.first().and_then(|s| s.parse::<i64>().ok()).unwrap_or(15);
+    if !(1..=43_200).contains(&minutes) {
+        let _ = bot
+            .send_html(chat_id, "❌ Длительность мута должна быть от 1 до 43 200 минут (30 дней).")
+            .await;
+        return;
+    }
     let reason = if tokens.len() > 1 {
         tokens[1..].join(" ")
     } else {
@@ -122,11 +128,12 @@ pub async fn cmd_mute(state: &AppState, bot: &BotClient, message: &Message, raw_
             log_action(
                 state,
                 format!(
-                    "🔇 <b>Мут (!мут):</b> {} ({}) замутил {} ({}) на {minutes} мин. Причина: {reason} в чате {chat_id}",
-                    user.full_name(),
+                    "🔇 <b>Мут (!мут):</b> {} ({}) замутил {} ({}) на {minutes} мин. Причина: {} в чате {chat_id}",
+                    escape_html(&user.full_name()),
                     user.id,
-                    target.full_name(),
-                    target.id
+                    escape_html(&target.full_name()),
+                    target.id,
+                    escape_html(&reason)
                 ),
             );
         }

@@ -435,7 +435,17 @@ pub async fn handle_shop_callback(state: &AppState, bot: &BotClient, cb: &Callba
         return;
     }
 
-    if cb_data.starts_with("shop_sell_menu") {
+    if let Some(raw) = cb_data.strip_prefix("shop_sell_menu") {
+        if let Some(oid_str) = raw.strip_prefix('_') {
+            if let Ok(oid) = oid_str.parse::<i64>() {
+                if oid != user_id {
+                    let _ = bot
+                        .answer_callback_query(&cb.id, Some("⚠️ Это не ваше меню магазина!"), true)
+                        .await;
+                    return;
+                }
+            }
+        }
         let _ = bot.answer_callback_query(&cb.id, None, false).await;
         if let Ok(data) = state.user_mgr.get_user_data(chat_id, user_id, None, None).await {
             render_sell_menu(bot, chat_id, msg.message_id, &data, user_id).await;
@@ -558,11 +568,13 @@ async fn process_buy(
     } else {
         7
     };
-    if item.cat == "biz" {
+    if item.cat == "biz" || matches!(item.action, ItemAction::Business) {
         let biz_count: i64 = inv
             .map(|m| {
                 m.iter()
-                    .filter(|(k, _)| find_item(k).is_some_and(|i| i.cat == "biz"))
+                    .filter(|(k, _)| {
+                        find_item(k).is_some_and(|i| i.cat == "biz" || matches!(i.action, ItemAction::Business))
+                    })
                     .map(|(_, v)| v.as_i64().unwrap_or(0))
                     .sum()
             })
@@ -578,11 +590,13 @@ async fn process_buy(
             return;
         }
     }
-    if item.cat == "cars" {
+    if item.cat == "cars" || matches!(item.action, ItemAction::Car) {
         let car_count: i64 = inv
             .map(|m| {
                 m.iter()
-                    .filter(|(k, _)| find_item(k).is_some_and(|i| i.cat == "cars"))
+                    .filter(|(k, _)| {
+                        find_item(k).is_some_and(|i| i.cat == "cars" || matches!(i.action, ItemAction::Car))
+                    })
                     .map(|(_, v)| v.as_i64().unwrap_or(0))
                     .sum()
             })
@@ -623,6 +637,16 @@ async fn process_buy(
     }
 
     let eff_cid = state.user_mgr.resolve_chat_id(chat_id, user_id);
+    let sick_now =
+        get_active_diseases(&state.db, &state.cache, &state.user_mgr, eff_cid, user_id, None)
+            .await;
+    if sick_now.iter().any(|d| d == "ureaplasmosis") {
+        let _ = bot
+            .answer_callback_query(&cb.id, Some("🦠 Уреаплазмоз: вход в магазин запрещён!"), true)
+            .await;
+        return;
+    }
+
     let lock = state.user_mgr.get_user_lock(eff_cid, user_id);
     let _guard = lock.lock().await;
 
@@ -633,12 +657,96 @@ async fn process_buy(
     else {
         return;
     };
+    if fresh.get("is_banned").and_then(|v| v.as_bool()).unwrap_or(false) {
+        let _ = bot.answer_callback_query(&cb.id, Some("Вы забанены."), true).await;
+        return;
+    }
+    if has_overdue_debt(fresh.get("debts")) {
+        let _ = bot
+            .answer_callback_query(
+                &cb.id,
+                Some("❌ У вас просроченный долг! Покупки запрещены."),
+                true,
+            )
+            .await;
+        return;
+    }
+    if item_id == "вип" && fresh.get("is_vip").and_then(|v| v.as_bool()).unwrap_or(false) {
+        let _ = bot
+            .answer_callback_query(&cb.id, Some("💎 У вас уже активен VIP-статус!"), true)
+            .await;
+        return;
+    }
+    let fresh_tax = calc_user_tax(state, &fresh, base_tax);
     let bal = fresh.get("balance").and_then(|v| v.as_i64()).unwrap_or(0);
+    let final_price = calc_final_price(item, bal, fresh_tax);
     if bal < final_price {
         let _ = bot
             .answer_callback_query(&cb.id, Some("Ошибка: Недостаточно денег"), true)
             .await;
         return;
+    }
+    let fresh_inv = fresh.get("inventory").and_then(|v| v.as_object());
+    if matches!(item.cat, "biz" | "cars" | "prestige") {
+        let owned = fresh_inv
+            .and_then(|m| m.get(item_id))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        if owned >= 5 {
+            let _ = bot
+                .answer_callback_query(
+                    &cb.id,
+                    Some("Ты не можешь иметь больше 5 штук одного товара!"),
+                    true,
+                )
+                .await;
+            return;
+        }
+    }
+    let fresh_limit = if fresh.get("is_vip").and_then(|v| v.as_bool()).unwrap_or(false) {
+        9
+    } else {
+        7
+    };
+    if matches!(item.action, ItemAction::Business) {
+        let bcnt: i64 = fresh_inv
+            .map(|m| {
+                m.iter()
+                    .filter(|(k, _)| find_item(k).is_some_and(|i| matches!(i.action, ItemAction::Business)))
+                    .map(|(_, v)| v.as_i64().unwrap_or(0))
+                    .sum()
+            })
+            .unwrap_or(0);
+        if bcnt >= fresh_limit {
+            let _ = bot
+                .answer_callback_query(
+                    &cb.id,
+                    Some(&format!("Лимит бизнесов ({fresh_limit}) достигнут!")),
+                    true,
+                )
+                .await;
+            return;
+        }
+    }
+    if matches!(item.action, ItemAction::Car) {
+        let ccnt: i64 = fresh_inv
+            .map(|m| {
+                m.iter()
+                    .filter(|(k, _)| find_item(k).is_some_and(|i| matches!(i.action, ItemAction::Car)))
+                    .map(|(_, v)| v.as_i64().unwrap_or(0))
+                    .sum()
+            })
+            .unwrap_or(0);
+        if ccnt >= fresh_limit {
+            let _ = bot
+                .answer_callback_query(
+                    &cb.id,
+                    Some(&format!("Лимит машин ({fresh_limit}) достигнут!")),
+                    true,
+                )
+                .await;
+            return;
+        }
     }
 
     fresh["balance"] = json!(bal - final_price);
@@ -983,12 +1091,15 @@ async fn process_sell_confirm(
                 upgrade_refund = (invested as f64 * SELL_RATIO) as i64;
             }
         }
-        let payout = base_unit_price * sell_count + upgrade_refund;
+        let payout = base_unit_price
+            .checked_mul(sell_count)
+            .and_then(|v| v.checked_add(upgrade_refund))
+            .unwrap_or(i64::MAX);
 
         let new_qty = owned_qty - sell_count;
         if new_qty <= 0 {
             inv.remove(item_id);
-            if item.cat == "biz" {
+            if matches!(item.action, ItemAction::Business) {
                 biz_levels.remove(item_id);
             }
         } else {
@@ -996,7 +1107,7 @@ async fn process_sell_confirm(
         }
         data["inventory"] = Value::Object(inv);
         data["biz_levels"] = Value::Object(biz_levels);
-        data["balance"] = json!(bal + payout);
+        data["balance"] = json!(bal.saturating_add(payout));
         (sell_count, payout)
     };
 

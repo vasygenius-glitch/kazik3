@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use kazik_db::user_manager::now_secs;
+use kazik_db::user_manager::{now_secs, record_unsettled_transfer};
 use kazik_tg::{
     BotClient, CallbackQuery, EditMessageTextParams, InlineKeyboardBuilder, Message,
     SendMessageParams,
@@ -376,18 +376,21 @@ pub async fn cb_bank_loan(state: &Arc<AppState>, bot: &BotClient, cb: &CallbackQ
     let short_id = parts[2];
     let loan_id = format!("bk_{short_id}");
 
-    let Some(info) = state.active_loans.get(&loan_id).map(|e| e.value().clone()) else {
+    let Some(peek) = state.active_loans.get(&loan_id).map(|e| e.value().clone()) else {
         let _ = bot.answer_callback_query(&cb.id, Some("Это предложение устарело."), true).await;
         return;
     };
     let Some(msg) = &cb.message else { return };
 
-    if cb.from.id != info.borrower_id && !(action == "no" && cb.from.id == info.lender_id) {
+    if cb.from.id != peek.borrower_id && !(action == "no" && cb.from.id == peek.lender_id) {
         let _ = bot.answer_callback_query(&cb.id, Some("Это предлагают не тебе!"), true).await;
         return;
     }
 
-    state.active_loans.remove(&loan_id);
+    let Some((_, info)) = state.active_loans.remove(&loan_id) else {
+        let _ = bot.answer_callback_query(&cb.id, Some("Это предложение устарело."), true).await;
+        return;
+    };
 
     if action == "no" {
         let txt = if cb.from.id == info.lender_id {
@@ -402,9 +405,14 @@ pub async fn cb_bank_loan(state: &Arc<AppState>, bot: &BotClient, cb: &CallbackQ
         return;
     }
 
-    let chat_id = info.chat_id;
+    let eff_cid = state.user_mgr.resolve_chat_id(info.chat_id, info.lender_id);
     let total_debt = calc_total_debt(info.amount, info.percent);
-    let Some(bank_data) = get_bank_info(state, chat_id, &info.lender_id.to_string()).await else {
+    // Lock bank BEFORE user to keep global lock order invariant.
+    let bank_lock = state.get_bank_lock(eff_cid, info.lender_id);
+    let _bg = bank_lock.lock().await;
+
+    let Some(bank_data) = get_bank_info(state, eff_cid, &info.lender_id.to_string()).await else {
+        drop(_bg);
         let _ = bot
             .edit_message_text(EditMessageTextParams::new(msg.chat.id, msg.message_id, "❌ Ошибка: Банк не найден."))
             .await;
@@ -412,6 +420,7 @@ pub async fn cb_bank_loan(state: &Arc<AppState>, bot: &BotClient, cb: &CallbackQ
     };
     let cap = bank_data.get("capital").and_then(|v| v.as_i64()).unwrap_or(0);
     if cap < info.amount {
+        drop(_bg);
         let _ = bot
             .edit_message_text(EditMessageTextParams::new(
                 msg.chat.id,
@@ -422,41 +431,71 @@ pub async fn cb_bank_loan(state: &Arc<AppState>, bot: &BotClient, cb: &CallbackQ
         return;
     }
 
-    let lock = state.user_mgr.get_user_lock(chat_id, info.borrower_id);
+    let lock = state.user_mgr.get_user_lock(eff_cid, info.borrower_id);
     let _guard = lock.lock().await;
     let Ok(mut b_data) = state
         .user_mgr
-        .get_user_data_locked(chat_id, info.borrower_id, None, None)
+        .get_user_data_locked(eff_cid, info.borrower_id, None, None)
         .await
     else {
         return;
     };
+    if b_data.get("is_banned").and_then(|v| v.as_bool()).unwrap_or(false) {
+        drop(_guard);
+        drop(_bg);
+        let _ = bot
+            .edit_message_text(EditMessageTextParams::new(
+                msg.chat.id,
+                msg.message_id,
+                "❌ Заёмщик заблокирован и не может брать кредиты.",
+            ))
+            .await;
+        return;
+    }
 
-    let due_date = (now_secs() as i64) + info.term_days * 86_400;
-    let debt_key = build_bank_debt_key(info.lender_id, due_date, info.guarantor_id, info.amount);
+    let mut due_date = (now_secs() as i64) + info.term_days * 86_400;
     let mut debts = b_data
         .get("debts")
         .and_then(|v| v.as_object())
         .cloned()
         .unwrap_or_default();
-    let prev = debts.get(&debt_key).and_then(|v| v.as_i64()).unwrap_or(0);
-    debts.insert(debt_key, json!(prev + total_debt));
+    let mut debt_key = build_bank_debt_key(info.lender_id, due_date, info.guarantor_id, info.amount);
+    // Avoid colliding keys on same-second approvals so per-loan principal suffix stays unique
+    while debts.contains_key(&debt_key) {
+        due_date += 1;
+        debt_key = build_bank_debt_key(info.lender_id, due_date, info.guarantor_id, info.amount);
+    }
 
     let cur_bal = b_data.get("balance").and_then(|v| v.as_i64()).unwrap_or(0);
+    let Some(new_bal) = cur_bal.checked_add(info.amount) else {
+        drop(_guard);
+        drop(_bg);
+        let _ = bot
+            .edit_message_text(EditMessageTextParams::new(
+                msg.chat.id,
+                msg.message_id,
+                "❌ Переполнение баланса заёмщика.",
+            ))
+            .await;
+        return;
+    };
+    debts.insert(debt_key, json!(total_debt));
     let score = get_credit_score(&b_data);
-    b_data["balance"] = json!(cur_bal + info.amount);
+    b_data["balance"] = json!(new_bal);
     b_data["debts"] = Value::Object(debts);
     b_data["credit_score"] = json!(score);
+    record_unsettled_transfer(&mut b_data, info.amount);
 
-    state.user_mgr.set_in_cache(chat_id, info.borrower_id, b_data).await;
-    state.user_mgr.mark_dirty(chat_id, info.borrower_id);
+    state.user_mgr.set_in_cache(eff_cid, info.borrower_id, b_data).await;
+    state.user_mgr.mark_dirty(eff_cid, info.borrower_id);
     drop(_guard);
-    let _ = state.user_mgr.flush_user_cache_immediately(chat_id, info.borrower_id).await;
+    let _ = state.user_mgr.flush_user_cache_immediately(eff_cid, info.borrower_id).await;
 
     let mut m = Map::new();
     m.insert("capital".into(), json!(cap - info.amount));
-    create_or_update_bank(state, chat_id, info.lender_id, m).await;
-    invalidate_bank_cache(state, chat_id, Some(info.lender_id), None);
+    create_or_update_bank(state, eff_cid, info.lender_id, m).await;
+    invalidate_bank_cache(state, eff_cid, Some(info.lender_id), None);
+    drop(_bg);
 
     let _ = bot.answer_callback_query(&cb.id, None, false).await;
     let _ = bot
@@ -489,6 +528,10 @@ pub async fn cmd_repay(state: &AppState, bot: &BotClient, message: &Message, raw
     };
     let Some(lender_user) = &reply.from else { return };
     let lender_id = lender_user.id;
+    if borrower_id == lender_id {
+        let _ = bot.send_html(chat_id, "❌ Нельзя возвращать долг самому себе.").await;
+        return;
+    }
 
     let Some(amt_str) = raw_args.split_whitespace().next() else {
         let _ = bot

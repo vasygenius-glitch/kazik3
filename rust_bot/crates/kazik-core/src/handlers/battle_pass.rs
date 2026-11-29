@@ -151,6 +151,7 @@ impl Default for UserBpRecord {
 pub struct BattlePassStore {
     file_path: PathBuf,
     records: Mutex<HashMap<String, UserBpRecord>>,
+    save_lock: Mutex<()>,
 }
 
 impl BattlePassStore {
@@ -163,6 +164,7 @@ impl BattlePassStore {
         Self {
             file_path,
             records: Mutex::new(HashMap::new()),
+            save_lock: Mutex::new(()),
         }
     }
 
@@ -175,6 +177,7 @@ impl BattlePassStore {
     }
 
     pub async fn save(&self) {
+        let _save_guard = self.save_lock.lock().await;
         let snap = self.records.lock().await.clone();
         if let Some(parent) = self.file_path.parent() {
             let _ = tokio::fs::create_dir_all(parent).await;
@@ -202,7 +205,7 @@ fn today_str() -> String {
 
 fn fmt_commas(n: i64) -> String {
     let neg = n < 0;
-    let s = n.abs().to_string();
+    let s = n.unsigned_abs().to_string();
     let mut rev = String::with_capacity(s.len() + s.len() / 3);
     for (i, ch) in s.chars().rev().enumerate() {
         if i > 0 && i % 3 == 0 {
@@ -484,18 +487,18 @@ async fn process_buy_premium(
     cb_edit: Option<(&CallbackQuery, i64)>,
 ) {
     let key = format!("{}:{user_id}", state.user_mgr.resolve_chat_id(chat_id, user_id));
-    {
+    let already_prem = {
         let mut map = state.battle_pass.records.lock().await;
-        let bp = map.entry(key.clone()).or_default();
-        if bp.premium {
-            let txt = "👑 У вас уже есть <b>Premium Боевой пропуск</b>!";
-            if let Some((cb, _)) = cb_edit {
-                let _ = bot.answer_callback_query(&cb.id, Some(txt), true).await;
-            } else {
-                let _ = bot.send_html(chat_id, txt).await;
-            }
-            return;
+        map.entry(key.clone()).or_default().premium
+    };
+    if already_prem {
+        let txt = "👑 У вас уже есть <b>Premium Боевой пропуск</b>!";
+        if let Some((cb, _)) = cb_edit {
+            let _ = bot.answer_callback_query(&cb.id, Some(txt), true).await;
+        } else {
+            let _ = bot.send_html(chat_id, txt).await;
         }
+        return;
     }
 
     let res = state
@@ -520,10 +523,28 @@ async fn process_buy_premium(
         return;
     };
 
-    {
+    let raced = {
         let mut map = state.battle_pass.records.lock().await;
         let bp = map.entry(key).or_default();
-        bp.premium = true;
+        if bp.premium {
+            true
+        } else {
+            bp.premium = true;
+            false
+        }
+    };
+    if raced {
+        let _ = state
+            .user_mgr
+            .update_user_balance(chat_id, user_id, PREMIUM_PRICE, None)
+            .await;
+        let txt = "👑 У вас уже есть <b>Premium Боевой пропуск</b>!";
+        if let Some((cb, _)) = cb_edit {
+            let _ = bot.answer_callback_query(&cb.id, Some(txt), true).await;
+        } else {
+            let _ = bot.send_html(chat_id, txt).await;
+        }
+        return;
     }
     state.battle_pass.save().await;
 
@@ -571,7 +592,7 @@ pub async fn handle_bp_callback(state: &AppState, bot: &BotClient, cb: &Callback
             let _ = bot.answer_callback_query(&cb.id, None, false).await;
         }
         "bp:claim_all" => {
-            let (free_lvls, prem_lvls, total_coins, total_boost, perks) = {
+            let claim_res = {
                 let mut map = state.battle_pass.records.lock().await;
                 let bp = map.entry(key.clone()).or_default();
                 let fl = claimable_levels(bp, "free");
@@ -581,31 +602,35 @@ pub async fn handle_bp_callback(state: &AppState, bot: &BotClient, cb: &Callback
                     Vec::new()
                 };
                 if fl.is_empty() && pl.is_empty() {
-                    let _ = bot
-                        .answer_callback_query(&cb.id, Some("🤷 Нет доступных наград для получения."), true)
-                        .await;
-                    return;
-                }
-                let mut coins = 0_i64;
-                let mut boost = 0_i64;
-                let mut perks = Vec::new();
-                for &idx in &fl {
-                    coins += FREE_REWARDS[idx].coins;
-                    boost += FREE_REWARDS[idx].xp_boost;
-                    if let Some(pk) = FREE_REWARDS[idx].perk {
-                        perks.push(pk);
+                    None
+                } else {
+                    let mut coins = 0_i64;
+                    let mut boost = 0_i64;
+                    let mut perks = Vec::new();
+                    for &idx in &fl {
+                        coins += FREE_REWARDS[idx].coins;
+                        boost += FREE_REWARDS[idx].xp_boost;
+                        if let Some(pk) = FREE_REWARDS[idx].perk {
+                            perks.push(pk);
+                        }
                     }
-                }
-                for &idx in &pl {
-                    coins += PREMIUM_REWARDS[idx].coins;
-                    boost += PREMIUM_REWARDS[idx].xp_boost;
-                    if let Some(pk) = PREMIUM_REWARDS[idx].perk {
-                        perks.push(pk);
+                    for &idx in &pl {
+                        coins += PREMIUM_REWARDS[idx].coins;
+                        boost += PREMIUM_REWARDS[idx].xp_boost;
+                        if let Some(pk) = PREMIUM_REWARDS[idx].perk {
+                            perks.push(pk);
+                        }
                     }
+                    bp.claimed_free.extend(fl.iter().copied());
+                    bp.claimed_premium.extend(pl.iter().copied());
+                    Some((fl, pl, coins, boost, perks))
                 }
-                bp.claimed_free.extend(fl.iter().copied());
-                bp.claimed_premium.extend(pl.iter().copied());
-                (fl, pl, coins, boost, perks)
+            };
+            let Some((free_lvls, prem_lvls, total_coins, total_boost, perks)) = claim_res else {
+                let _ = bot
+                    .answer_callback_query(&cb.id, Some("🤷 Нет доступных наград для получения."), true)
+                    .await;
+                return;
             };
             let _ = (&free_lvls, &prem_lvls);
             let new_bal = if total_coins > 0 {
@@ -686,29 +711,26 @@ pub async fn handle_bp_callback(state: &AppState, bot: &BotClient, cb: &Callback
                         .await;
                     return;
                 };
-                {
+                let err_msg = {
                     let mut map = state.battle_pass.records.lock().await;
                     let bp = map.entry(key.clone()).or_default();
                     ensure_today_quests(bp);
-                    let Some(entry) = bp.quests.quests.get_mut(quest_id) else {
-                        let _ = bot
-                            .answer_callback_query(&cb.id, Some("❌ Квест не найден на сегодня."), true)
-                            .await;
-                        return;
-                    };
-                    if entry.claimed {
-                        let _ = bot
-                            .answer_callback_query(&cb.id, Some("✅ Награда уже получена!"), true)
-                            .await;
-                        return;
+                    if let Some(entry) = bp.quests.quests.get_mut(quest_id) {
+                        if entry.claimed {
+                            Some("✅ Награда уже получена!")
+                        } else if entry.progress < qdef.goal {
+                            Some("⏳ Квест ещё не выполнен!")
+                        } else {
+                            entry.claimed = true;
+                            None
+                        }
+                    } else {
+                        Some("❌ Квест не найден на сегодня.")
                     }
-                    if entry.progress < qdef.goal {
-                        let _ = bot
-                            .answer_callback_query(&cb.id, Some("⏳ Квест ещё не выполнен!"), true)
-                            .await;
-                        return;
-                    }
-                    entry.claimed = true;
+                };
+                if let Some(em) = err_msg {
+                    let _ = bot.answer_callback_query(&cb.id, Some(em), true).await;
+                    return;
                 }
 
                 let new_bal = state

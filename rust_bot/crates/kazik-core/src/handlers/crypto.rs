@@ -16,7 +16,7 @@ use crate::state::AppState;
 pub fn fmt_dots(num: f64) -> String {
     let n = num.round() as i64;
     let neg = n < 0;
-    let s = n.abs().to_string();
+    let s = n.unsigned_abs().to_string();
     let mut rev = String::with_capacity(s.len() + s.len() / 3);
     for (i, ch) in s.chars().rev().enumerate() {
         if i > 0 && i % 3 == 0 {
@@ -41,6 +41,10 @@ pub async fn get_crypto_config(state: &AppState) -> Value {
 
 pub async fn get_all_coins(state: &AppState) -> Map<String, Value> {
     let _guard = state.crypto_lock.lock().await;
+    get_all_coins_locked(state).await
+}
+
+pub async fn get_all_coins_locked(state: &AppState) -> Map<String, Value> {
     let current_time = now_secs() as i64;
 
     if let Ok(Some(doc)) = state.db.get_doc("bot_settings/crypto_coins").await {
@@ -144,8 +148,7 @@ pub async fn get_all_coins(state: &AppState) -> Map<String, Value> {
     default_coins
 }
 
-pub async fn update_coins(state: &AppState, coins: &Map<String, Value>) -> bool {
-    let _guard = state.crypto_lock.lock().await;
+pub async fn save_coins_locked(state: &AppState, coins: &Map<String, Value>) -> bool {
     state
         .db
         .set_doc(
@@ -155,6 +158,11 @@ pub async fn update_coins(state: &AppState, coins: &Map<String, Value>) -> bool 
         )
         .await
         .is_ok()
+}
+
+pub async fn update_coins(state: &AppState, coins: &Map<String, Value>) -> bool {
+    let _guard = state.crypto_lock.lock().await;
+    save_coins_locked(state, coins).await
 }
 
 fn generate_single_chart_cached(state: &AppState, coin_name: &str, ticker: &str, prices: &[f64]) -> Vec<u8> {
@@ -299,41 +307,40 @@ pub async fn cmd_cr_crash(state: &AppState, bot: &BotClient, message: &Message, 
         return;
     };
     let ticker = ticker_arg.to_lowercase();
-    let mut coins = get_all_coins(state).await;
-    if let Some(coin_val) = coins.get_mut(&ticker) {
-        if let Some(coin_obj) = coin_val.as_object_mut() {
-            let mut prices: Vec<f64> = coin_obj
-                .get("prices")
-                .and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|x| x.as_f64()).collect())
-                .unwrap_or_else(|| vec![100.0]);
-            let old_p = *prices.last().unwrap_or(&100.0);
-            let new_price = {
-                let mut rng = rand::thread_rng();
-                ((old_p * rng.gen_range(0.01..=0.10)) as i64).max(1) as f64
-            };
-            prices.push(new_price);
-            if prices.len() > 30 {
-                prices.remove(0);
-            }
-            coin_obj.insert("prices".to_string(), json!(prices));
-            update_coins(state, &coins).await;
-            let _ = bot
-                .send_html(
-                    chat_id,
-                    format!(
-                        "📉📉📉 ТОТАЛЬНЫЙ КРАХ! Рынок в ужасе! {} рухнул до {} сыр.",
-                        ticker.to_uppercase(),
-                        fmt_dots(new_price)
-                    ),
+    let msg_to_send = {
+        let _guard = state.crypto_lock.lock().await;
+        let mut coins = get_all_coins_locked(state).await;
+        if let Some(coin_val) = coins.get_mut(&ticker) {
+            if let Some(coin_obj) = coin_val.as_object_mut() {
+                let mut prices: Vec<f64> = coin_obj
+                    .get("prices")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_f64()).collect())
+                    .unwrap_or_else(|| vec![100.0]);
+                let old_p = *prices.last().unwrap_or(&100.0);
+                let new_price = {
+                    let mut rng = rand::thread_rng();
+                    ((old_p * rng.gen_range(0.01..=0.10)) as i64).max(1) as f64
+                };
+                prices.push(new_price);
+                if prices.len() > 30 {
+                    prices.remove(0);
+                }
+                coin_obj.insert("prices".to_string(), json!(prices));
+                save_coins_locked(state, &coins).await;
+                format!(
+                    "📉📉📉 ТОТАЛЬНЫЙ КРАХ! Рынок в ужасе! {} рухнул до {} сыр.",
+                    escape_html(&ticker.to_uppercase()),
+                    fmt_dots(new_price)
                 )
-                .await;
+            } else {
+                "❌ Монета повреждена в базе данных.".to_string()
+            }
+        } else {
+            "❌ Монета не найдена в базе данных.".to_string()
         }
-    } else {
-        let _ = bot
-            .send_html(chat_id, "❌ Монета не найдена в базе данных.")
-            .await;
-    }
+    };
+    let _ = bot.send_html(chat_id, msg_to_send).await;
 }
 
 pub async fn cmd_cr_price(state: &AppState, bot: &BotClient, message: &Message, raw_args: &str) {
@@ -354,61 +361,63 @@ pub async fn cmd_cr_price(state: &AppState, bot: &BotClient, message: &Message, 
     }
     let ticker = parts[0].to_lowercase();
     let val_str = parts[1];
-    let mut coins = get_all_coins(state).await;
-    if let Some(coin_val) = coins.get_mut(&ticker) {
-        if let Some(coin_obj) = coin_val.as_object_mut() {
-            let mut prices: Vec<f64> = coin_obj
-                .get("prices")
-                .and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|x| x.as_f64()).collect())
-                .unwrap_or_else(|| vec![100.0]);
-            let old_p = *prices.last().unwrap_or(&100.0) as i64;
-            let parsed = if let Some(rest) = val_str.strip_prefix('+') {
-                rest.parse::<i64>().map(|v| old_p + v)
-            } else if let Some(rest) = val_str.strip_prefix('-') {
-                rest.parse::<i64>().map(|v| old_p - v)
+    let msg_txt = {
+        let _guard = state.crypto_lock.lock().await;
+        let mut coins = get_all_coins_locked(state).await;
+        if let Some(coin_val) = coins.get_mut(&ticker) {
+            if let Some(coin_obj) = coin_val.as_object_mut() {
+                let mut prices: Vec<f64> = coin_obj
+                    .get("prices")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_f64()).collect())
+                    .unwrap_or_else(|| vec![100.0]);
+                let old_p = *prices.last().unwrap_or(&100.0) as i64;
+                let parsed = if let Some(rest) = val_str.strip_prefix('+') {
+                    rest.parse::<i64>().map(|v| old_p.saturating_add(v))
+                } else if let Some(rest) = val_str.strip_prefix('-') {
+                    rest.parse::<i64>().map(|v| old_p.saturating_sub(v))
+                } else {
+                    val_str.parse::<i64>()
+                };
+                let Ok(raw_new) = parsed else {
+                    drop(_guard);
+                    let _ = bot
+                        .send_html(chat_id, "❌ Укажите корректное число для цены.")
+                        .await;
+                    return;
+                };
+                let new_price = raw_new.max(1) as f64;
+                prices.push(new_price);
+                if prices.len() > 30 {
+                    prices.remove(0);
+                }
+                coin_obj.insert("prices".to_string(), json!(prices));
+                save_coins_locked(state, &coins).await;
+                let t_esc = escape_html(&ticker.to_uppercase());
+                if (new_price as i64) > old_p {
+                    format!(
+                        "🚀 Админский ПАМП! Курс {t_esc} взлетел до {} сыр.",
+                        fmt_dots(new_price)
+                    )
+                } else if (new_price as i64) < old_p {
+                    format!(
+                        "📉 Админский ДАМП! Курс {t_esc} опущен до {} сыр.",
+                        fmt_dots(new_price)
+                    )
+                } else {
+                    format!(
+                        "⚖️ Курс {t_esc} установлен ровно на {} сыр.",
+                        fmt_dots(new_price)
+                    )
+                }
             } else {
-                val_str.parse::<i64>()
-            };
-            let Ok(raw_new) = parsed else {
-                let _ = bot
-                    .send_html(chat_id, "❌ Укажите корректное число для цены.")
-                    .await;
-                return;
-            };
-            let new_price = raw_new.max(1) as f64;
-            prices.push(new_price);
-            if prices.len() > 30 {
-                prices.remove(0);
+                "❌ Монета повреждена в базе данных.".to_string()
             }
-            coin_obj.insert("prices".to_string(), json!(prices));
-            update_coins(state, &coins).await;
-            let msg_txt = if (new_price as i64) > old_p {
-                format!(
-                    "🚀 Админский ПАМП! Курс {} взлетел до {} сыр.",
-                    ticker.to_uppercase(),
-                    fmt_dots(new_price)
-                )
-            } else if (new_price as i64) < old_p {
-                format!(
-                    "📉 Админский ДАМП! Курс {} опущен до {} сыр.",
-                    ticker.to_uppercase(),
-                    fmt_dots(new_price)
-                )
-            } else {
-                format!(
-                    "⚖️ Курс {} установлен ровно на {} сыр.",
-                    ticker.to_uppercase(),
-                    fmt_dots(new_price)
-                )
-            };
-            let _ = bot.send_html(chat_id, msg_txt).await;
+        } else {
+            "❌ Монета не найдена в базе данных.".to_string()
         }
-    } else {
-        let _ = bot
-            .send_html(chat_id, "❌ Монета не найдена в базе данных.")
-            .await;
-    }
+    };
+    let _ = bot.send_html(chat_id, msg_txt).await;
 }
 
 pub async fn cmd_create_coin(state: &AppState, bot: &BotClient, message: &Message, raw_args: &str) {
@@ -428,7 +437,17 @@ pub async fn cmd_create_coin(state: &AppState, bot: &BotClient, message: &Messag
             .await;
         return;
     }
-    let ticker: String = parts[0].trim().to_lowercase().chars().take(8).collect();
+    let raw_ticker = parts[0].trim();
+    if !(2..=10).contains(&raw_ticker.len()) || !raw_ticker.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        let _ = bot
+            .send_html(
+                chat_id,
+                "❌ Тикер должен содержать от 2 до 10 латинских букв или цифр (A-Z, 0-9).",
+            )
+            .await;
+        return;
+    }
+    let ticker = raw_ticker.to_lowercase();
     let name_raw: String = parts[1].trim().chars().take(32).collect();
     let name = escape_html(&name_raw);
     let start_price = {
@@ -436,37 +455,36 @@ pub async fn cmd_create_coin(state: &AppState, bot: &BotClient, message: &Messag
         rng.gen_range(100..=500)
     };
 
-    let mut coins = get_all_coins(state).await;
-    if coins.contains_key(&ticker) {
-        let _ = bot
-            .send_html(chat_id, "❌ Этот тикер уже занят другой монетой.")
-            .await;
+    let err_msg = {
+        let _guard = state.crypto_lock.lock().await;
+        let mut coins = get_all_coins_locked(state).await;
+        if coins.contains_key(&ticker) {
+            Some("❌ Этот тикер уже занят другой монетой.")
+        } else if coins
+            .values()
+            .filter(|c| c.get("creator").and_then(|v| v.as_i64()) == Some(user_id))
+            .count()
+            >= 2
+        {
+            Some("❌ Достигнут лимит: вы можете создать максимум 2 монеты.")
+        } else {
+            coins.insert(
+                ticker.clone(),
+                json!({
+                    "name": name,
+                    "ticker": ticker.to_uppercase(),
+                    "prices": [start_price],
+                    "creator": user_id,
+                }),
+            );
+            save_coins_locked(state, &coins).await;
+            None
+        }
+    };
+    if let Some(msg) = err_msg {
+        let _ = bot.send_html(chat_id, msg).await;
         return;
     }
-    let user_coins = coins
-        .values()
-        .filter(|c| c.get("creator").and_then(|v| v.as_i64()) == Some(user_id))
-        .count();
-    if user_coins >= 2 {
-        let _ = bot
-            .send_html(
-                chat_id,
-                "❌ Достигнут лимит: вы можете создать максимум 2 монеты.",
-            )
-            .await;
-        return;
-    }
-
-    coins.insert(
-        ticker.clone(),
-        json!({
-            "name": name,
-            "ticker": ticker.to_uppercase(),
-            "prices": [start_price],
-            "creator": user_id,
-        }),
-    );
-    update_coins(state, &coins).await;
     let _ = bot
         .send_html(
             chat_id,
@@ -508,23 +526,24 @@ pub async fn cmd_cr_send(state: &AppState, bot: &BotClient, message: &Message, r
         let _ = bot.send_html(chat_id, "❌ Сумма должна быть числом.").await;
         return;
     };
-    if amount <= 0 {
+    if amount < 2 {
         let _ = bot
-            .send_html(chat_id, "❌ Сумма перевода должна быть больше 0.")
+            .send_html(chat_id, "❌ Минимальная сумма перевода — 2 монеты (с учетом комиссии).")
             .await;
         return;
     }
 
     let coin_id = ticker.to_lowercase();
-    let (id1, id2) = state.user_mgr.ordered_user_pair(chat_id, user_id, target.id);
-    let lock1 = state.user_mgr.get_user_lock(chat_id, id1);
-    let lock2 = state.user_mgr.get_user_lock(chat_id, id2);
+    let eff_cid = state.user_mgr.resolve_chat_id(chat_id, user_id);
+    let (id1, id2) = state.user_mgr.ordered_user_pair(eff_cid, user_id, target.id);
+    let lock1 = state.user_mgr.get_user_lock(eff_cid, id1);
+    let lock2 = state.user_mgr.get_user_lock(eff_cid, id2);
     let _g1 = lock1.lock().await;
     let _g2 = lock2.lock().await;
 
     let Ok(mut ud) = state
         .user_mgr
-        .get_user_data_locked(chat_id, user_id, None, None)
+        .get_user_data_locked(eff_cid, user_id, None, None)
         .await
     else {
         return;
@@ -536,8 +555,10 @@ pub async fn cmd_cr_send(state: &AppState, bot: &BotClient, message: &Message, r
         .unwrap_or_default();
     let cur_qty = port.get(&coin_id).and_then(|v| v.as_i64()).unwrap_or(0);
     if cur_qty < amount {
+        drop(_g2);
+        drop(_g1);
         let _ = bot
-            .send_html(chat_id, format!("❌ На вашем балансе недостаточно {ticker}."))
+            .send_html(chat_id, format!("❌ На вашем балансе недостаточно {}.", escape_html(&ticker)))
             .await;
         return;
     }
@@ -555,7 +576,7 @@ pub async fn cmd_cr_send(state: &AppState, bot: &BotClient, message: &Message, r
 
     let Ok(mut rd) = state
         .user_mgr
-        .get_user_data_locked(chat_id, target.id, None, None)
+        .get_user_data_locked(eff_cid, target.id, None, None)
         .await
     else {
         return;
@@ -566,9 +587,16 @@ pub async fn cmd_cr_send(state: &AppState, bot: &BotClient, message: &Message, r
         .cloned()
         .unwrap_or_default();
     let r_cur = r_port.get(&coin_id).and_then(|v| v.as_i64()).unwrap_or(0);
-    r_port.insert(coin_id.clone(), json!(r_cur + final_amt));
+    let Some(new_r_qty) = r_cur.checked_add(final_amt) else {
+        drop(_g2);
+        drop(_g1);
+        let _ = bot
+            .send_html(chat_id, "❌ Переполнение криптокошелька получателя.")
+            .await;
+        return;
+    };
+    r_port.insert(coin_id.clone(), json!(new_r_qty));
 
-    let eff_cid = state.user_mgr.resolve_chat_id(chat_id, user_id);
     ud["crypto_portfolio"] = Value::Object(port);
     rd["crypto_portfolio"] = Value::Object(r_port);
     state.user_mgr.set_in_cache(eff_cid, user_id, ud).await;
@@ -584,8 +612,9 @@ pub async fn cmd_cr_send(state: &AppState, bot: &BotClient, message: &Message, r
         .send_html(
             chat_id,
             format!(
-                "💸 Перевод завершен! Получено: <b>{}</b> {ticker} (налог 10%).",
-                fmt_dots(final_amt as f64)
+                "💸 Перевод завершен! Получено: <b>{}</b> {} (налог 10%).",
+                fmt_dots(final_amt as f64),
+                escape_html(&ticker)
             ),
         )
         .await;
@@ -604,10 +633,21 @@ pub async fn cmd_cr_delcoin(state: &AppState, bot: &BotClient, message: &Message
         return;
     };
     let ticker = ticker_arg.to_lowercase();
-    let mut coins = get_all_coins(state).await;
-    let Some(coin_val) = coins.get(&ticker).cloned() else {
-        let _ = bot.send_html(chat_id, "❌ Такая монета не найдена.").await;
-        return;
+    let coin_val = {
+        let _guard = state.crypto_lock.lock().await;
+        let mut coins = get_all_coins_locked(state).await;
+        let Some(cv) = coins.remove(&ticker) else {
+            drop(_guard);
+            let _ = bot.send_html(chat_id, "❌ Такая монета не найдена.").await;
+            return;
+        };
+        if !save_coins_locked(state, &coins).await {
+            drop(_guard);
+            error!("Failed to remove coin {ticker}");
+            let _ = bot.send_html(chat_id, "❌ Ошибка удаления.").await;
+            return;
+        }
+        cv
     };
     let last_price = coin_val
         .get("prices")
@@ -636,58 +676,55 @@ pub async fn cmd_cr_delcoin(state: &AppState, bot: &BotClient, message: &Message
             continue;
         };
         for (uid_str, u_data) in users_docs {
-            let mut port = u_data
+            let qty = u_data
                 .get("crypto_portfolio")
-                .and_then(|v| v.as_object())
-                .cloned()
-                .unwrap_or_default();
-            let qty = port.get(&ticker).and_then(|v| v.as_i64()).unwrap_or(0);
-            if qty > 0 {
-                let refund_amount = qty * last_price;
-                port.remove(&ticker);
-                if let (Ok(cid_num), Ok(uid_num)) = (cid_str.parse::<i64>(), uid_str.parse::<i64>()) {
-                    let _ = state
-                        .user_mgr
-                        .update_user_balance(cid_num, uid_num, refund_amount, None)
-                        .await;
-                    let _ = state
-                        .user_mgr
-                        .update_user_field(cid_num, uid_num, "crypto_portfolio", Value::Object(port))
-                        .await;
-                } else {
-                    let cur_bal = u_data.get("balance").and_then(|v| v.as_i64()).unwrap_or(0);
-                    let mut fields = Map::new();
-                    fields.insert("balance".to_string(), json!(cur_bal + refund_amount));
-                    fields.insert("crypto_portfolio".to_string(), Value::Object(port));
-                    let _ = state
-                        .db
-                        .update_doc(&format!("chats/{cid_str}/users/{uid_str}"), fields)
-                        .await;
+                .and_then(|v| v.get(&ticker))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            if qty <= 0 {
+                continue;
+            }
+            if let (Ok(cid_num), Ok(uid_num)) = (cid_str.parse::<i64>(), uid_str.parse::<i64>()) {
+                let eff_cid = state.user_mgr.resolve_chat_id(cid_num, uid_num);
+                let lock = state.user_mgr.get_user_lock(eff_cid, uid_num);
+                let _g = lock.lock().await;
+                if let Ok(mut ud) = state.user_mgr.get_user_data_locked(eff_cid, uid_num, None, None).await {
+                    let mut port = ud
+                        .get("crypto_portfolio")
+                        .and_then(|v| v.as_object())
+                        .cloned()
+                        .unwrap_or_default();
+                    let cur_qty = port.get(&ticker).and_then(|v| v.as_i64()).unwrap_or(0);
+                    if cur_qty > 0 {
+                        let refund_amount = cur_qty.saturating_mul(last_price);
+                        port.remove(&ticker);
+                        let cur_bal = ud.get("balance").and_then(|v| v.as_i64()).unwrap_or(0);
+                        ud["balance"] = json!(cur_bal.saturating_add(refund_amount));
+                        ud["crypto_portfolio"] = Value::Object(port);
+                        state.user_mgr.set_in_cache(eff_cid, uid_num, ud).await;
+                        state.user_mgr.mark_dirty(eff_cid, uid_num);
+                        refunded_count += 1;
+                        total_refund = total_refund.saturating_add(refund_amount);
+                    }
                 }
-                refunded_count += 1;
-                total_refund += refund_amount;
+                drop(_g);
+                let _ = state.user_mgr.flush_user_cache_immediately(eff_cid, uid_num).await;
             }
         }
     }
 
-    coins.remove(&ticker);
-    if update_coins(state, &coins).await {
-        let _ = bot
-            .send_html(
-                chat_id,
-                format!(
-                    "🗑 Монета <b>{}</b> была успешно удалена с биржи (делистинг).\n\
-                     💰 Средства возвращены {refunded_count} игрокам (всего {} сыр. по цене {} за монету).",
-                    ticker.to_uppercase(),
-                    fmt_dots(total_refund as f64),
-                    fmt_dots(last_price as f64)
-                ),
-            )
-            .await;
-    } else {
-        error!("Failed to remove coin {ticker}");
-        let _ = bot.send_html(chat_id, "❌ Ошибка удаления.").await;
-    }
+    let _ = bot
+        .send_html(
+            chat_id,
+            format!(
+                "🗑 Монета <b>{}</b> была успешно удалена с биржи (делистинг).\n\
+                 💰 Средства возвращены {refunded_count} игрокам (всего {} сыр. по цене {} за монету).",
+                escape_html(&ticker.to_uppercase()),
+                fmt_dots(total_refund as f64),
+                fmt_dots(last_price as f64)
+            ),
+        )
+        .await;
 }
 
 pub async fn cmd_crypto_main(state: &AppState, bot: &BotClient, message: &Message) {
@@ -752,7 +789,7 @@ pub async fn handle_crypto_callback(state: &AppState, bot: &BotClient, cb: &Call
                 curr
             };
             let emoji = if curr >= prev { "🚀" } else { "🩸" };
-            let ticker = coin.get("ticker").and_then(|v| v.as_str()).unwrap_or(cid);
+            let ticker = escape_html(coin.get("ticker").and_then(|v| v.as_str()).unwrap_or(cid));
             text.push_str(&format!("<b>{ticker}</b>: {} сыр. {emoji}\n", fmt_dots(curr)));
             rows.push(vec![InlineKeyboardButton {
                 text: format!("{ticker} | {}", fmt_dots(curr)),

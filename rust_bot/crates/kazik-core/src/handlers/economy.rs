@@ -27,6 +27,13 @@ const MAX_BANK_ROB_LOOT: i64 = 15_000_000;
 const MIN_BANK_ROB_LOOT: i64 = 100_000;
 const GAME_TTL: f64 = 60.0;
 
+fn parse_bank_name(val: Option<&Value>) -> Option<i64> {
+    val.and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+    })
+}
+
 fn calc_commission(amount: i64, tax_percent: i64) -> i64 {
     if tax_percent <= 0 || amount <= 0 {
         return 0;
@@ -350,40 +357,101 @@ pub async fn cmd_pay(state: &AppState, bot: &BotClient, message: &Message, raw_a
     };
 
     // Atomic under deterministic user lock order
-    let (id1, id2) = state.user_mgr.ordered_user_pair(chat_id, sender_id, target_user.id);
-    let lock1 = state.user_mgr.get_user_lock(chat_id, id1);
-    let lock2 = state.user_mgr.get_user_lock(chat_id, id2);
+    let eff_cid = state.user_mgr.resolve_chat_id(chat_id, sender_id);
+    let (id1, id2) = state.user_mgr.ordered_user_pair(eff_cid, sender_id, target_user.id);
+    let lock1 = state.user_mgr.get_user_lock(eff_cid, id1);
+    let lock2 = state.user_mgr.get_user_lock(eff_cid, id2);
     let _g1 = lock1.lock().await;
     let _g2 = lock2.lock().await;
 
     let Ok(mut s_data) = state
         .user_mgr
-        .get_user_data_locked(chat_id, sender_id, None, None)
+        .get_user_data_locked(eff_cid, sender_id, None, None)
         .await
     else {
         return;
     };
+    if s_data.get("is_banned").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return;
+    }
     let s_bal = s_data.get("balance").and_then(|v| v.as_i64()).unwrap_or(0);
     if s_bal < total_cost {
+        drop(_g2);
+        drop(_g1);
         let _ = bot
             .send_html(chat_id, "❌ Перевод не выполнен: Недостаточно средств для перевода.")
             .await;
         return;
     }
+    // Re-check 1h Prestige starting capital freeze inside user lock against TOCTOU races
+    let locked_last_prestige = s_data
+        .get("last_prestige_time")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    if now_secs() - locked_last_prestige < 3600.0 {
+        let p_lvl = s_data.get("prestige_level").and_then(|v| v.as_i64()).unwrap_or(0);
+        let start_bonus = get_tier(p_lvl).map(|t| t.starting_bonus).unwrap_or(0);
+        if s_bal - total_cost < start_bonus {
+            drop(_g2);
+            drop(_g1);
+            let _ = bot
+                .send_html(
+                    chat_id,
+                    "🔒 Стартовый капитал Престижа заморожен от передачи другим игрокам (действует анти-абуз защита на 1 час после перерождения). Инвестируйте его в покупку бизнесов или улучшений!",
+                )
+                .await;
+            return;
+        }
+    }
+
     let Ok(mut t_data) = state
         .user_mgr
-        .get_user_data_locked(chat_id, target_user.id, None, None)
+        .get_user_data_locked(eff_cid, target_user.id, None, None)
         .await
     else {
         return;
     };
+    let locked_target_prestige = t_data
+        .get("prestige_level")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let locked_max_allowed = match locked_target_prestige {
+        0 => 15_000_000,
+        1 => 100_000_000,
+        2 => 500_000_000,
+        3 => 2_000_000_000,
+        4 => 10_000_000_000,
+        _ => 50_000_000_000,
+    };
+    if amount > locked_max_allowed {
+        drop(_g2);
+        drop(_g1);
+        let _ = bot
+            .send_html(
+                chat_id,
+                format!(
+                    "🚫 Получатель ранга Престиж {locked_target_prestige} не может принимать разовые переводы свыше <b>{}</b> сыр. (защита от накрутки и перелива капитала).",
+                    format_spaces(locked_max_allowed)
+                ),
+            )
+            .await;
+        return;
+    }
+
     let t_bal = t_data.get("balance").and_then(|v| v.as_i64()).unwrap_or(0);
+    let Some(new_t_bal) = t_bal.checked_add(amount) else {
+        drop(_g2);
+        drop(_g1);
+        let _ = bot
+            .send_html(chat_id, "❌ Переполнение баланса получателя.")
+            .await;
+        return;
+    };
 
     s_data["balance"] = json!(s_bal - total_cost);
-    t_data["balance"] = json!(t_bal + amount);
+    t_data["balance"] = json!(new_t_bal);
     record_unsettled_transfer(&mut t_data, amount);
 
-    let eff_cid = state.user_mgr.resolve_chat_id(chat_id, sender_id);
     state.user_mgr.set_in_cache(eff_cid, sender_id, s_data.clone()).await;
     state.user_mgr.mark_dirty(eff_cid, sender_id);
     state.user_mgr.set_in_cache(eff_cid, target_user.id, t_data).await;
@@ -397,14 +465,18 @@ pub async fn cmd_pay(state: &AppState, bot: &BotClient, message: &Message, raw_a
 
     // Redirect commission to bank or human admins
     if commission > 0 {
-        let bank_id = s_data.get("bank_name").and_then(|v| v.as_str()).map(ToString::to_string);
+        let bank_id = parse_bank_name(s_data.get("bank_name"));
         let mut redirected_to_bank = false;
         if let Some(bid) = bank_id {
+            let b_lock = state.get_bank_lock(eff_cid, bid);
+            let _bg = b_lock.lock().await;
             let b_path = format!("chats/{eff_cid}/banks/{bid}");
-            if let Ok(Some(mut b_doc)) = state.db.get_doc(&b_path).await {
+            if let Ok(Some(b_doc)) = state.db.get_doc(&b_path).await {
                 let cap = b_doc.get("capital").and_then(|v| v.as_i64()).unwrap_or(0);
-                b_doc["capital"] = json!(cap + commission);
-                let _ = state.db.set_doc(&b_path, b_doc, true).await;
+                let mut m = serde_json::Map::new();
+                m.insert("capital".into(), json!(cap.saturating_add(commission)));
+                crate::handlers::bank::create_or_update_bank(state, eff_cid, bid, m).await;
+                crate::handlers::bank::invalidate_bank_cache(state, eff_cid, Some(bid), None);
                 redirected_to_bank = true;
             }
         }
@@ -572,6 +644,17 @@ pub async fn cb_claim_bonus(state: &AppState, bot: &BotClient, cb: &CallbackQuer
     let active_diseases =
         get_active_diseases(&state.db, &state.cache, &state.user_mgr, chat_id, user_id, Some(&pre))
             .await;
+    if active_diseases.iter().any(|d| d == "gonorrhea") {
+        let _ = bot
+            .edit_message_text(EditMessageTextParams::new(
+                chat_id,
+                msg.message_id,
+                "🦠 Из-за болезни тебе отказано в бонусе.",
+            ))
+            .await;
+        let _ = bot.answer_callback_query(&cb.id, None, false).await;
+        return;
+    }
     let lobby_type = fetch_active_lobby_type(state, chat_id, user_id, now).await;
 
     let eff_cid = state.user_mgr.resolve_chat_id(chat_id, user_id);
@@ -604,10 +687,8 @@ pub async fn cb_claim_bonus(state: &AppState, bot: &BotClient, cb: &CallbackQuer
     }
 
     let bank_deposit = data.get("bank_deposit").and_then(|v| v.as_i64()).unwrap_or(0);
-    let has_custom_bank = data
-        .get("bank_name")
-        .and_then(|v| v.as_str())
-        .is_some_and(|s| !s.is_empty());
+    let custom_bank_id = parse_bank_name(data.get("bank_name"));
+    let has_custom_bank = custom_bank_id.is_some();
     let is_daily = user_id == state.config.creator_id
         || (now - data.get("last_daily_time").and_then(|v| v.as_f64()).unwrap_or(0.0)
             >= DAILY_COOLDOWN);
@@ -692,22 +773,11 @@ pub async fn cb_claim_bonus(state: &AppState, bot: &BotClient, cb: &CallbackQuer
         tax_percent = (tax_percent - pperks.tax_discount).max(0);
     }
 
-    let extra_income = biz_income + car_income + bank_income;
+    let extra_income = biz_income.saturating_add(car_income).saturating_add(bank_income);
     let tax_amt = (extra_income as f64 * (tax_percent as f64 / 100.0)) as i64;
 
-    if tax_amt > 0 && has_custom_bank {
-        if let Some(bid) = data.get("bank_name").and_then(|v| v.as_str()) {
-            let b_path = format!("chats/{eff_cid}/banks/{bid}");
-            if let Ok(Some(mut b_doc)) = state.db.get_doc(&b_path).await {
-                let cap = b_doc.get("capital").and_then(|v| v.as_i64()).unwrap_or(0);
-                b_doc["capital"] = json!(cap + tax_amt);
-                let _ = state.db.set_doc(&b_path, b_doc, true).await;
-            }
-        }
-    }
-
     let meme_bonuses = crate::handlers::cards_system::get_user_meme_bonuses(&data);
-    let card_boost = (((base_bonus + extra_income) as f64) * meme_bonuses.multiplier) as i64
+    let card_boost = (((base_bonus.saturating_add(extra_income)) as f64) * meme_bonuses.multiplier) as i64
         + meme_bonuses.flat;
 
     let mut luxury_tax = 0_i64;
@@ -715,7 +785,7 @@ pub async fn cb_claim_bonus(state: &AppState, bot: &BotClient, cb: &CallbackQuer
         let threshold = get_tier(pperks.level + 1)
             .map(|t| t.cost)
             .unwrap_or(50_000_000);
-        let total_wealth = balance + bank_deposit;
+        let total_wealth = balance.saturating_add(bank_deposit);
         if total_wealth > threshold {
             let excess = total_wealth - threshold;
             luxury_tax = (excess as f64 * 0.015) as i64;
@@ -725,7 +795,10 @@ pub async fn cb_claim_bonus(state: &AppState, bot: &BotClient, cb: &CallbackQuer
         }
     }
 
-    let subtotal = base_bonus + extra_income - tax_amt + card_boost;
+    let subtotal = base_bonus
+        .saturating_add(extra_income)
+        .saturating_sub(tax_amt)
+        .saturating_add(card_boost);
     let prestige_boosted = (subtotal as f64 * pperks.income_multiplier) as i64;
     let prestige_bonus_amount = (prestige_boosted - subtotal).max(0);
     let mut total = prestige_boosted;
@@ -742,21 +815,35 @@ pub async fn cb_claim_bonus(state: &AppState, bot: &BotClient, cb: &CallbackQuer
 
     let max_tax = (total - base_bonus).max(0).min((total as f64 * 0.25) as i64);
     let applied_luxury_tax = luxury_tax.min(max_tax);
-    total -= applied_luxury_tax;
+    total = total.saturating_sub(applied_luxury_tax);
 
-    data["balance"] = json!(balance + total);
+    // Note: bank_income is already included in extra_income -> balance; do not double-add to bank_deposit.
+    data["balance"] = json!(balance.saturating_add(total));
     data["last_bonus_time"] = json!(now);
     if is_daily {
         data["last_daily_time"] = json!(now);
-        if bank_deposit > 0 && !has_custom_bank {
-            data["bank_deposit"] = json!(bank_deposit + bank_income);
-        }
     }
 
     state.user_mgr.set_in_cache(eff_cid, user_id, data).await;
     state.user_mgr.mark_dirty(eff_cid, user_id);
     drop(_guard);
     let _ = state.user_mgr.flush_user_cache_immediately(eff_cid, user_id).await;
+
+    // Credit custom bank tax AFTER dropping user_lock so bank_lock order is never inverted.
+    if tax_amt > 0 {
+        if let Some(bid) = custom_bank_id {
+            let b_lock = state.get_bank_lock(eff_cid, bid);
+            let _bg = b_lock.lock().await;
+            let b_path = format!("chats/{eff_cid}/banks/{bid}");
+            if let Ok(Some(b_doc)) = state.db.get_doc(&b_path).await {
+                let cap = b_doc.get("capital").and_then(|v| v.as_i64()).unwrap_or(0);
+                let mut m = serde_json::Map::new();
+                m.insert("capital".into(), json!(cap.saturating_add(tax_amt)));
+                crate::handlers::bank::create_or_update_bank(state, eff_cid, bid, m).await;
+                crate::handlers::bank::invalidate_bank_cache(state, eff_cid, Some(bid), None);
+            }
+        }
+    }
 
     let mut text = String::from("🧾 <b>Квитанция о доходах</b>\n\n");
     if base_bonus > 0 {
@@ -846,18 +933,24 @@ async fn process_collectors(
             .await;
 
         let eff_cid = state.user_mgr.resolve_chat_id(chat_id, user_id);
-        if let Some(banker_str) = lender_key.strip_prefix("bank_") {
+        if let Some(rest) = lender_key.strip_prefix("bank_") {
             let mut lender_name = "Банк".to_string();
-            let b_path = format!("chats/{eff_cid}/banks/{banker_str}");
-            if let Ok(Some(mut b_doc)) = state.db.get_doc(&b_path).await {
-                lender_name = b_doc
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Неизвестный Банк")
-                    .to_string();
-                let cap = b_doc.get("capital").and_then(|v| v.as_i64()).unwrap_or(0);
-                b_doc["capital"] = json!(cap + pay_amount);
-                let _ = state.db.set_doc(&b_path, b_doc, true).await;
+            if let Some(banker_id) = rest.split('_').next().and_then(|s| s.parse::<i64>().ok()) {
+                let b_lock = state.get_bank_lock(eff_cid, banker_id);
+                let _bg = b_lock.lock().await;
+                let b_path = format!("chats/{eff_cid}/banks/{banker_id}");
+                if let Ok(Some(b_doc)) = state.db.get_doc(&b_path).await {
+                    lender_name = b_doc
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Неизвестный Банк")
+                        .to_string();
+                    let cap = b_doc.get("capital").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let mut m = serde_json::Map::new();
+                    m.insert("capital".into(), json!(cap.saturating_add(pay_amount)));
+                    crate::handlers::bank::create_or_update_bank(state, eff_cid, banker_id, m).await;
+                    crate::handlers::bank::invalidate_bank_cache(state, eff_cid, Some(banker_id), None);
+                }
             }
             let msg = format!(
                 "\n\n🦹‍♂️ <b>КОЛЛЕКТОРЫ БАНКА!</b> Забрали <b>{pay_amount}</b> сыр. в счёт долга для <b>{}</b>.",
@@ -905,18 +998,43 @@ pub async fn cmd_work(state: &AppState, bot: &BotClient, message: &Message) {
     let chat_id = message.chat.id;
     let user_id = user.id;
     let full_name = escape_html(&user.full_name());
+    let eff_cid = state.user_mgr.resolve_chat_id(chat_id, user_id);
 
-    let Ok(data) = state
-        .user_mgr
-        .get_user_data(chat_id, user_id, Some(&full_name), user.username.as_deref())
-        .await
-    else {
-        return;
+    let now = now_secs();
+    let data = {
+        let lock = state.user_mgr.get_user_lock(eff_cid, user_id);
+        let _guard = lock.lock().await;
+        let Ok(mut data) = state
+            .user_mgr
+            .get_user_data_locked(eff_cid, user_id, Some(&full_name), user.username.as_deref())
+            .await
+        else {
+            return;
+        };
+        if data.get("is_banned").and_then(|v| v.as_bool()).unwrap_or(false) {
+            drop(_guard);
+            let _ = bot.send_html(chat_id, "Ты в бане и не можешь работать.").await;
+            return;
+        }
+        let last_work = data
+            .get("last_work_time")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        if now - last_work < WORK_COOLDOWN {
+            drop(_guard);
+            let remain = (WORK_COOLDOWN - (now - last_work)) as i64;
+            let mins = remain / 60;
+            let secs = remain % 60;
+            let _ = bot
+                .send_html(chat_id, format!("⏳ Ты устал. Отдохни ещё {mins} мин. {secs} сек."))
+                .await;
+            return;
+        }
+        data["last_work_time"] = json!(now);
+        state.user_mgr.set_in_cache(eff_cid, user_id, data.clone()).await;
+        state.user_mgr.mark_dirty(eff_cid, user_id);
+        data
     };
-    if data.get("is_banned").and_then(|v| v.as_bool()).unwrap_or(false) {
-        let _ = bot.send_html(chat_id, "Ты в бане и не можешь работать.").await;
-        return;
-    }
 
     let sick =
         get_active_diseases(&state.db, &state.cache, &state.user_mgr, chat_id, user_id, Some(&data))
@@ -927,21 +1045,6 @@ pub async fn cmd_work(state: &AppState, bot: &BotClient, message: &Message) {
                 chat_id,
                 "🦠 <b>ВИЧ</b>: У тебя нет сил работать. Зарплата обнулена.",
             )
-            .await;
-        return;
-    }
-
-    let last_work = data
-        .get("last_work_time")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.0);
-    let now = now_secs();
-    if now - last_work < WORK_COOLDOWN {
-        let remain = (WORK_COOLDOWN - (now - last_work)) as i64;
-        let mins = remain / 60;
-        let secs = remain % 60;
-        let _ = bot
-            .send_html(chat_id, format!("⏳ Ты устал. Отдохни ещё {mins} мин. {secs} сек."))
             .await;
         return;
     }
@@ -961,12 +1064,15 @@ pub async fn cmd_work(state: &AppState, bot: &BotClient, message: &Message) {
 
     let mut bank_profit_msg = String::new();
     if is_banker {
-        let eff_cid = state.user_mgr.resolve_chat_id(chat_id, user_id);
+        let b_lock = state.get_bank_lock(eff_cid, user_id);
+        let _bg = b_lock.lock().await;
         let b_path = format!("chats/{eff_cid}/banks/{user_id}");
-        if let Ok(Some(mut b_doc)) = state.db.get_doc(&b_path).await {
+        if let Ok(Some(b_doc)) = state.db.get_doc(&b_path).await {
             let cap = b_doc.get("capital").and_then(|v| v.as_i64()).unwrap_or(0);
-            b_doc["capital"] = json!(cap + banker_contrib);
-            let _ = state.db.set_doc(&b_path, b_doc, true).await;
+            let mut m = serde_json::Map::new();
+            m.insert("capital".into(), json!(cap.saturating_add(banker_contrib)));
+            crate::handlers::bank::create_or_update_bank(state, eff_cid, user_id, m).await;
+            crate::handlers::bank::invalidate_bank_cache(state, eff_cid, Some(user_id), None);
             bank_profit_msg = format!(
                 "\n🏢 Ваша деятельность принесла банку <b>+{banker_contrib}</b> сыр. в капитал!"
             );
@@ -1024,10 +1130,7 @@ pub async fn cmd_work(state: &AppState, bot: &BotClient, message: &Message) {
             .update_user_balance(chat_id, user_id, final_earnings, None)
             .await;
     }
-    let _ = state
-        .user_mgr
-        .update_user_field(chat_id, user_id, "last_work_time", json!(now))
-        .await;
+    let _ = state.user_mgr.flush_user_cache_immediately(eff_cid, user_id).await;
 
     let s_cfg = get_season_config(&state.db, &state.cache).await;
     let seasonal_jobs: Option<Vec<String>> = if s_cfg
@@ -1228,41 +1331,52 @@ pub async fn cmd_crime(state: &AppState, bot: &BotClient, message: &Message) {
     let user_id = user.id;
     let full_name = escape_html(&user.full_name());
 
-    let Ok(data) = state
-        .user_mgr
-        .get_user_data(chat_id, user_id, Some(&full_name), user.username.as_deref())
-        .await
-    else {
-        return;
+    let eff_cid = state.user_mgr.resolve_chat_id(chat_id, user_id);
+    let now = now_secs();
+    let data = {
+        let lock = state.user_mgr.get_user_lock(eff_cid, user_id);
+        let _guard = lock.lock().await;
+        let Ok(mut data) = state
+            .user_mgr
+            .get_user_data_locked(eff_cid, user_id, Some(&full_name), user.username.as_deref())
+            .await
+        else {
+            return;
+        };
+        if data.get("is_banned").and_then(|v| v.as_bool()).unwrap_or(false) {
+            drop(_guard);
+            let _ = bot
+                .send_html(chat_id, "Ты в бане и не можешь совершать преступления.")
+                .await;
+            return;
+        }
+
+        let last_crime = data
+            .get("last_crime_time")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        if now - last_crime < CRIME_COOLDOWN {
+            drop(_guard);
+            let remain = (CRIME_COOLDOWN - (now - last_crime)) as i64;
+            let mins = remain / 60;
+            let secs = remain % 60;
+            let _ = bot
+                .send_html(
+                    chat_id,
+                    format!("⏳ Копы ищут тебя. Заляг на дно ещё {mins} мин. {secs} сек."),
+                )
+                .await;
+            return;
+        }
+        data["last_crime_time"] = json!(now);
+        state.user_mgr.set_in_cache(eff_cid, user_id, data.clone()).await;
+        state.user_mgr.mark_dirty(eff_cid, user_id);
+        data
     };
-    if data.get("is_banned").and_then(|v| v.as_bool()).unwrap_or(false) {
-        let _ = bot
-            .send_html(chat_id, "Ты в бане и не можешь совершать преступления.")
-            .await;
-        return;
-    }
 
     let sick =
         get_active_diseases(&state.db, &state.cache, &state.user_mgr, chat_id, user_id, Some(&data))
             .await;
-
-    let last_crime = data
-        .get("last_crime_time")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.0);
-    let now = now_secs();
-    if now - last_crime < CRIME_COOLDOWN {
-        let remain = (CRIME_COOLDOWN - (now - last_crime)) as i64;
-        let mins = remain / 60;
-        let secs = remain % 60;
-        let _ = bot
-            .send_html(
-                chat_id,
-                format!("⏳ Копы ищут тебя. Заляг на дно ещё {mins} мин. {secs} сек."),
-            )
-            .await;
-        return;
-    }
 
     let stealth_level = data
         .get("skills")
@@ -1326,10 +1440,7 @@ pub async fn cmd_crime(state: &AppState, bot: &BotClient, message: &Message) {
             .user_mgr
             .update_user_balance(chat_id, user_id, -fine, Some(0))
             .await;
-        let _ = state
-            .user_mgr
-            .update_user_field(chat_id, user_id, "last_crime_time", json!(now))
-            .await;
+        let _ = state.user_mgr.flush_user_cache_immediately(eff_cid, user_id).await;
         let _ = bot.send_html(chat_id, msg).await;
         return;
     }
@@ -1342,12 +1453,15 @@ pub async fn cmd_crime(state: &AppState, bot: &BotClient, message: &Message) {
 
     let mut bank_profit_msg = String::new();
     if is_banker {
-        let eff_cid = state.user_mgr.resolve_chat_id(chat_id, user_id);
+        let b_lock = state.get_bank_lock(eff_cid, user_id);
+        let _bg = b_lock.lock().await;
         let b_path = format!("chats/{eff_cid}/banks/{user_id}");
-        if let Ok(Some(mut b_doc)) = state.db.get_doc(&b_path).await {
+        if let Ok(Some(b_doc)) = state.db.get_doc(&b_path).await {
             let cap = b_doc.get("capital").and_then(|v| v.as_i64()).unwrap_or(0);
-            b_doc["capital"] = json!(cap + contrib_raw);
-            let _ = state.db.set_doc(&b_path, b_doc, true).await;
+            let mut m = serde_json::Map::new();
+            m.insert("capital".into(), json!(cap.saturating_add(contrib_raw)));
+            crate::handlers::bank::create_or_update_bank(state, eff_cid, user_id, m).await;
+            crate::handlers::bank::invalidate_bank_cache(state, eff_cid, Some(user_id), None);
             bank_profit_msg = format!(
                 "\n🏢 Часть теневой добычи (<b>+{contrib_raw}</b> сыр.) отмыта и зачислена в капитал вашего банка!"
             );
@@ -1390,10 +1504,7 @@ pub async fn cmd_crime(state: &AppState, bot: &BotClient, message: &Message) {
             .update_user_balance(chat_id, user_id, final_earnings, None)
             .await;
     }
-    let _ = state
-        .user_mgr
-        .update_user_field(chat_id, user_id, "last_crime_time", json!(now))
-        .await;
+    let _ = state.user_mgr.flush_user_cache_immediately(eff_cid, user_id).await;
 
     let raw_afk = format!(
         "🥷 <b>Успешное проникновение!</b> Ты нашёл <b>{final_earnings}</b> сыр.{pet_msg}{lobby_msg}{collector_msg}{bank_profit_msg}{season_msg}"
@@ -1514,7 +1625,7 @@ pub async fn cb_crime_btn(state: &AppState, bot: &BotClient, cb: &CallbackQuery)
         let penalty = rand::thread_rng().gen_range(500..=1500);
         let _ = state
             .user_mgr
-            .update_user_balance(chat_id, cb.from.id, -penalty, None)
+            .update_user_balance(chat_id, cb.from.id, -penalty, Some(0))
             .await;
         format!("{original}\n\n🚨 <b>ПРОВАЛ!</b> Сирена! Ты потерял <b>{penalty}</b> сыр.")
     };
@@ -1595,14 +1706,39 @@ pub async fn cmd_rob_bank(state: &AppState, bot: &BotClient, message: &Message) 
             || b_name.to_lowercase().contains(&identifier.to_lowercase())
     });
 
-    let Some((bank_doc_id, mut bank_data)) = found else {
+    let Some((bank_doc_id, _)) = found else {
         let _ = bot
             .send_html(chat_id, "🏦 Банк не найден. Проверь название.")
             .await;
         return;
     };
 
-    let target_banker_id = bank_data.get("banker_id").and_then(|v| v.as_i64()).unwrap_or(0);
+    let Ok(banker_key_id) = bank_doc_id.parse::<i64>() else {
+        let _ = bot
+            .send_html(chat_id, "🏦 Банк не найден. Проверь название.")
+            .await;
+        return;
+    };
+    if banker_key_id == user_id {
+        let _ = bot
+            .send_html(chat_id, "🏦 Ты не можешь грабить собственный банк!")
+            .await;
+        return;
+    }
+
+    // Lock bank BEFORE user to serialize cooldown + immunity + capital updates safely
+    let b_lock = state.get_bank_lock(eff_cid, banker_key_id);
+    let _bg = b_lock.lock().await;
+    let b_path = format!("chats/{eff_cid}/banks/{bank_doc_id}");
+    let Ok(Some(bank_data)) = state.db.get_doc(&b_path).await else {
+        drop(_bg);
+        let _ = bot
+            .send_html(chat_id, "🏦 Банк не найден. Проверь название.")
+            .await;
+        return;
+    };
+
+    let target_banker_id = bank_data.get("banker_id").and_then(|v| v.as_i64()).unwrap_or(banker_key_id);
     let bank_name = escape_html(
         bank_data
             .get("name")
@@ -1610,6 +1746,7 @@ pub async fn cmd_rob_bank(state: &AppState, bot: &BotClient, message: &Message) 
             .unwrap_or(identifier),
     );
     if target_banker_id == user_id {
+        drop(_bg);
         let _ = bot
             .send_html(chat_id, "🏦 Ты не можешь грабить собственный банк!")
             .await;
@@ -1618,6 +1755,7 @@ pub async fn cmd_rob_bank(state: &AppState, bot: &BotClient, message: &Message) 
 
     let capital = bank_data.get("capital").and_then(|v| v.as_i64()).unwrap_or(0);
     if capital < 100_000 {
+        drop(_bg);
         let _ = bot
             .send_html(chat_id, "🏦 В этом банке слишком мало денег, грабить нечего!")
             .await;
@@ -1629,6 +1767,7 @@ pub async fn cmd_rob_bank(state: &AppState, bot: &BotClient, message: &Message) 
         .and_then(|v| v.as_f64())
         .unwrap_or(0.0);
     if now - last_robbed < BANK_ROB_IMMUNITY_TIME {
+        drop(_bg);
         let rem = (BANK_ROB_IMMUNITY_TIME - (now - last_robbed)) as i64;
         let b_h = rem / 3600;
         let b_m = (rem % 3600) / 60;
@@ -1643,15 +1782,42 @@ pub async fn cmd_rob_bank(state: &AppState, bot: &BotClient, message: &Message) 
         return;
     }
 
-    let _ = state
+    let u_lock = state.user_mgr.get_user_lock(eff_cid, user_id);
+    let _ug = u_lock.lock().await;
+    let Ok(mut fresh_u) = state
         .user_mgr
-        .update_user_field(chat_id, user_id, "last_bank_rob_time", json!(now))
-        .await;
-    let b_path = format!("chats/{eff_cid}/banks/{bank_doc_id}");
-    bank_data["last_robbed_time"] = json!(now);
-    let _ = state.db.set_doc(&b_path, bank_data.clone(), true).await;
+        .get_user_data_locked(eff_cid, user_id, Some(&full_name), user.username.as_deref())
+        .await
+    else {
+        return;
+    };
+    if fresh_u.get("is_banned").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return;
+    }
+    let fresh_last_rob = fresh_u
+        .get("last_bank_rob_time")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    if now - fresh_last_rob < ROB_BANK_COOLDOWN {
+        drop(_ug);
+        drop(_bg);
+        let rem = (ROB_BANK_COOLDOWN - (now - fresh_last_rob)) as i64;
+        let hours = rem / 3600;
+        let mins = (rem % 3600) / 60;
+        let _ = bot
+            .send_html(
+                chat_id,
+                format!("⏳ Полиция патрулирует. Заляг на дно ещё на {hours} ч. {mins} мин."),
+            )
+            .await;
+        return;
+    }
+    fresh_u["last_bank_rob_time"] = json!(now);
+    state.user_mgr.set_in_cache(eff_cid, user_id, fresh_u.clone()).await;
+    state.user_mgr.mark_dirty(eff_cid, user_id);
+    drop(_ug);
 
-    let stealth_level = data
+    let stealth_level = fresh_u
         .get("skills")
         .and_then(|s| s.get("stealth"))
         .and_then(|v| v.as_i64())
@@ -1676,12 +1842,18 @@ pub async fn cmd_rob_bank(state: &AppState, bot: &BotClient, message: &Message) 
         let stolen = raw_stolen
             .clamp(MIN_BANK_ROB_LOOT, MAX_BANK_ROB_LOOT)
             .min((capital / 2).max(1));
-        bank_data["capital"] = json!((capital - stolen).max(0));
-        let _ = state.db.set_doc(&b_path, bank_data, true).await;
+        let mut m = serde_json::Map::new();
+        m.insert("last_robbed_time".into(), json!(now));
+        m.insert("capital".into(), json!((capital - stolen).max(0)));
+        crate::handlers::bank::create_or_update_bank(state, eff_cid, banker_key_id, m).await;
+        crate::handlers::bank::invalidate_bank_cache(state, eff_cid, Some(banker_key_id), None);
+        drop(_bg);
+
         let _ = state
             .user_mgr
             .update_user_balance(chat_id, user_id, stolen, None)
             .await;
+        let _ = state.user_mgr.flush_user_cache_immediately(eff_cid, user_id).await;
         let formatted_stolen = format_spaces(stolen);
         let _ = bot
             .send_html(
@@ -1702,12 +1874,19 @@ pub async fn cmd_rob_bank(state: &AppState, bot: &BotClient, message: &Message) 
                 .await;
         }
     } else {
-        let user_balance = data.get("balance").and_then(|v| v.as_i64()).unwrap_or(0).max(0);
+        let mut m = serde_json::Map::new();
+        m.insert("last_robbed_time".into(), json!(now));
+        crate::handlers::bank::create_or_update_bank(state, eff_cid, banker_key_id, m).await;
+        crate::handlers::bank::invalidate_bank_cache(state, eff_cid, Some(banker_key_id), None);
+        drop(_bg);
+
+        let user_balance = fresh_u.get("balance").and_then(|v| v.as_i64()).unwrap_or(0).max(0);
         let penalty = ((user_balance as f64 * 0.10) as i64).clamp(500_000, 5_000_000);
         let _ = state
             .user_mgr
             .update_user_balance(chat_id, user_id, -penalty, Some(0))
             .await;
+        let _ = state.user_mgr.flush_user_cache_immediately(eff_cid, user_id).await;
         let sec_guard_msg = if sec_level > 0 {
             format!(" (Охрана {sec_level} ур. нейтрализовала налёт)")
         } else {

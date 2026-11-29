@@ -8,7 +8,7 @@ use serde_json::{json, Map, Value};
 
 use crate::backup_system::{backup_database, decode_backup, restore_database};
 use crate::escape::escape_html;
-use crate::handlers::crypto::{get_all_coins, update_coins};
+use crate::handlers::crypto::{get_all_coins, get_all_coins_locked, save_coins_locked};
 use crate::lock_system::{get_locked_chats, toggle_lock};
 use crate::shop_catalog::preserve_protected_inventory;
 use crate::spy::{get_spy_chats, toggle_spy};
@@ -650,6 +650,10 @@ pub async fn try_handle_callback(
                 }
             }
         }
+        state.user_mgr.discard_user_cache().await;
+        if wtype == "economy" {
+            state.bank_cache.clear();
+        }
         safe_answer(bot, cb, Some(&format!("Экономика сброшена! ({uwiped} иг., {cwiped} кл.)")), true).await;
         send_global_wipes_menu(bot, ui_cid, cid, Some(mid)).await;
         return true;
@@ -824,39 +828,52 @@ pub async fn try_handle_callback(
         }
         let cid = cb_i64(&parts, 3).unwrap_or(0);
         let ticker = parts[4..].join("_").to_lowercase();
-        let mut coins = get_all_coins(state).await;
-        if let Some(coin) = coins.remove(&ticker) {
-            let last_price = coin.get("prices").and_then(|v| v.as_array()).and_then(|a| a.last()).and_then(|v| v.as_i64()).unwrap_or(100);
+        let removed_coin = {
+            let _cg = state.crypto_lock.lock().await;
+            let mut coins = get_all_coins_locked(state).await;
+            let c = coins.remove(&ticker);
+            if c.is_some() {
+                save_coins_locked(state, &coins).await;
+            }
+            c
+        };
+        if let Some(coin) = removed_coin {
+            let last_price = coin.get("prices").and_then(|v| v.as_array()).and_then(|a| a.last()).and_then(|v| v.as_f64()).unwrap_or(100.0) as i64;
             let mut refunded_cnt = 0_i64;
             let mut total_refund = 0_i64;
             for (c_id_str, _) in state.db.list_collection("chats").await.unwrap_or_default() {
                 for (u_id_str, ud) in state.db.list_collection(&format!("chats/{c_id_str}/users")).await.unwrap_or_default() {
-                    if let Some(mut port) = ud.get("crypto_portfolio").and_then(|v| v.as_object()).cloned() {
-                        if let Some(qty_v) = port.remove(&ticker) {
-                            let qty = qty_v.as_i64().unwrap_or(0);
-                            if qty > 0 {
-                                let refund = qty * last_price;
-                                let bal = ud.get("balance").and_then(|v| v.as_i64()).unwrap_or(0);
-                                let mut m = Map::new();
-                                m.insert("balance".into(), json!(bal + refund));
-                                m.insert("crypto_portfolio".into(), Value::Object(port));
-                                let _ = state.db.update_doc(&format!("chats/{c_id_str}/users/{u_id_str}"), m).await;
-                                if let (Ok(c_i), Ok(u_i)) = (c_id_str.parse::<i64>(), u_id_str.parse::<i64>()) {
-                                    state.user_mgr.invalidate_user_cache(c_i, u_i).await;
+                    let qty = ud.get("crypto_portfolio").and_then(|v| v.get(&ticker)).and_then(|v| v.as_i64()).unwrap_or(0);
+                    if qty > 0 {
+                        if let (Ok(c_i), Ok(u_i)) = (c_id_str.parse::<i64>(), u_id_str.parse::<i64>()) {
+                            let eff_cid = state.user_mgr.resolve_chat_id(c_i, u_i);
+                            let lock = state.user_mgr.get_user_lock(eff_cid, u_i);
+                            let _ug = lock.lock().await;
+                            if let Ok(mut u_doc) = state.user_mgr.get_user_data_locked(eff_cid, u_i, None, None).await {
+                                let mut port = u_doc.get("crypto_portfolio").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+                                let q = port.remove(&ticker).and_then(|v| v.as_i64()).unwrap_or(0);
+                                if q > 0 {
+                                    let refund = q.saturating_mul(last_price);
+                                    let bal = u_doc.get("balance").and_then(|v| v.as_i64()).unwrap_or(0);
+                                    u_doc["balance"] = json!(bal.saturating_add(refund));
+                                    u_doc["crypto_portfolio"] = Value::Object(port);
+                                    state.user_mgr.set_in_cache(eff_cid, u_i, u_doc).await;
+                                    state.user_mgr.mark_dirty(eff_cid, u_i);
+                                    refunded_cnt += 1;
+                                    total_refund = total_refund.saturating_add(refund);
                                 }
-                                refunded_cnt += 1;
-                                total_refund += refund;
                             }
+                            drop(_ug);
+                            let _ = state.user_mgr.flush_user_cache_immediately(eff_cid, u_i).await;
                         }
                     }
                 }
             }
-            update_coins(state, &coins).await;
             safe_answer(bot, cb, Some("✅ Делистинг выполнен!"), true).await;
             let kb = InlineKeyboardBuilder::new().button("⬅️ В крипто-меню", format!("db_crypto_menu_{cid}")).as_markup();
             safe_edit(bot, ui_cid, mid, format!(
                 "🗑 Монета <b>{}</b> удалена с биржи.\n💰 Возвращено {refunded_cnt} игрокам: <b>{} сыр.</b>",
-                ticker.to_uppercase(), fmt_money(total_refund)
+                escape_html(&ticker.to_uppercase()), fmt_money(total_refund)
             ), Some(kb)).await;
         }
         return true;
@@ -888,9 +905,10 @@ pub async fn try_handle_callback(
             let title = c_id_str.parse::<i64>().ok().and_then(|c| wl.get(&c)).cloned().unwrap_or_else(|| format!("Чат {c_id_str}"));
             for (u_id_str, ud) in state.db.list_collection(&format!("chats/{c_id_str}/users")).await.unwrap_or_default() {
                 if ud.get("is_banker").and_then(|v| v.as_bool()).unwrap_or(false) {
-                    let uname = ud.get("username").and_then(|v| v.as_str()).unwrap_or("NoUsername");
+                    let uname = escape_html(ud.get("username").and_then(|v| v.as_str()).unwrap_or("NoUsername"));
+                    let title_esc = escape_html(&title);
                     let bal = ud.get("balance").and_then(|v| v.as_i64()).unwrap_or(0);
-                    text.push_str(&format!("• 🏢 {title}: @{uname} (<code>{u_id_str}</code>) — {} сыр.\n", fmt_money(bal)));
+                    text.push_str(&format!("• 🏢 {title_esc}: @{uname} (<code>{u_id_str}</code>) — {} сыр.\n", fmt_money(bal)));
                     kb = kb.button(format!("❌ Разжаловать @{uname} ({title})"), format!("db_ext_delbanker_{cid}_{c_id_str}_{u_id_str}"));
                     found = true;
                 }
@@ -1311,12 +1329,15 @@ pub async fn try_handle_fsm(
             let Some(ticker) = fsm.coin_ticker.clone() else { clear_fsm(state, ui_cid, uid); return true; };
             let name = escape_html(&txt.chars().take(32).collect::<String>());
             let start_p = { rand::thread_rng().gen_range(100..=500) };
-            let mut coins = get_all_coins(state).await;
-            coins.insert(ticker.clone(), json!({
-                "name": name, "ticker": ticker.to_uppercase(), "prices": [start_p], "creator": uid
-            }));
-            update_coins(state, &coins).await;
-            let _ = bot.send_html(ui_cid, format!("✅ Монета <b>{name}</b> ({}) добавлена на биржу!\n💰 Начальный курс: {} сыр.", ticker.to_uppercase(), fmt_money(start_p))).await;
+            {
+                let _cg = state.crypto_lock.lock().await;
+                let mut coins = get_all_coins_locked(state).await;
+                coins.insert(ticker.clone(), json!({
+                    "name": name, "ticker": ticker.to_uppercase(), "prices": [start_p], "creator": uid
+                }));
+                save_coins_locked(state, &coins).await;
+            }
+            let _ = bot.send_html(ui_cid, format!("✅ Монета <b>{name}</b> ({}) добавлена на биржу!\n💰 Начальный курс: {} сыр.", escape_html(&ticker.to_uppercase()), fmt_money(start_p))).await;
             clear_fsm(state, ui_cid, uid);
             send_crypto_menu(state, bot, ui_cid, cid, mid).await;
             let _ = bot.delete_message(ui_cid, message.message_id).await;
@@ -1328,13 +1349,21 @@ pub async fn try_handle_fsm(
                 let _ = bot.send_html(ui_cid, "❌ Курс монеты должен быть целым числом больше нуля:").await;
                 return true;
             };
-            let mut coins = get_all_coins(state).await;
-            if let Some(coin) = coins.get_mut(&ticker).and_then(|v| v.as_object_mut()) {
-                let mut prices = coin.get("prices").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-                prices.push(json!(price));
-                coin.insert("prices".into(), Value::Array(prices));
-                update_coins(state, &coins).await;
-                let _ = bot.send_html(ui_cid, format!("✅ Курс монеты <b>{}</b> изменен на <b>{} сыр.</b>", ticker.to_uppercase(), fmt_money(price))).await;
+            let found = {
+                let _cg = state.crypto_lock.lock().await;
+                let mut coins = get_all_coins_locked(state).await;
+                if let Some(coin) = coins.get_mut(&ticker).and_then(|v| v.as_object_mut()) {
+                    let mut prices = coin.get("prices").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                    prices.push(json!(price));
+                    coin.insert("prices".into(), Value::Array(prices));
+                    save_coins_locked(state, &coins).await;
+                    true
+                } else {
+                    false
+                }
+            };
+            if found {
+                let _ = bot.send_html(ui_cid, format!("✅ Курс монеты <b>{}</b> изменен на <b>{} сыр.</b>", escape_html(&ticker.to_uppercase()), fmt_money(price))).await;
             }
             clear_fsm(state, ui_cid, uid);
             send_crypto_coin_view(state, bot, ui_cid, cid, &ticker, mid).await;
@@ -1347,16 +1376,24 @@ pub async fn try_handle_fsm(
                 let _ = bot.send_html(ui_cid, "❌ Процент должен быть целым числом от -99 до +1000:").await;
                 return true;
             };
-            let mut coins = get_all_coins(state).await;
-            if let Some(coin) = coins.get_mut(&ticker).and_then(|v| v.as_object_mut()) {
-                let mut prices = coin.get("prices").and_then(|v| v.as_array()).cloned().unwrap_or_else(|| vec![json!(100)]);
-                let last_p = prices.last().and_then(|v| v.as_f64()).unwrap_or(100.0);
-                let new_p = ((last_p * (1.0 + pct as f64 / 100.0)) as i64).max(1);
-                prices.push(json!(new_p));
-                coin.insert("prices".into(), Value::Array(prices));
-                update_coins(state, &coins).await;
+            let updated_p = {
+                let _cg = state.crypto_lock.lock().await;
+                let mut coins = get_all_coins_locked(state).await;
+                if let Some(coin) = coins.get_mut(&ticker).and_then(|v| v.as_object_mut()) {
+                    let mut prices = coin.get("prices").and_then(|v| v.as_array()).cloned().unwrap_or_else(|| vec![json!(100)]);
+                    let last_p = prices.last().and_then(|v| v.as_f64()).unwrap_or(100.0);
+                    let new_p = ((last_p * (1.0 + pct as f64 / 100.0)) as i64).max(1);
+                    prices.push(json!(new_p));
+                    coin.insert("prices".into(), Value::Array(prices));
+                    save_coins_locked(state, &coins).await;
+                    Some(new_p)
+                } else {
+                    None
+                }
+            };
+            if let Some(new_p) = updated_p {
                 let sign = if pct >= 0 { "+" } else { "" };
-                let _ = bot.send_html(ui_cid, format!("📊 Курс монеты <b>{}</b> изменен на <b>{sign}{pct}%</b>! Текущая цена: <b>{} сыр.</b>", ticker.to_uppercase(), fmt_money(new_p))).await;
+                let _ = bot.send_html(ui_cid, format!("📊 Курс монеты <b>{}</b> изменен на <b>{sign}{pct}%</b>! Текущая цена: <b>{} сыр.</b>", escape_html(&ticker.to_uppercase()), fmt_money(new_p))).await;
             }
             clear_fsm(state, ui_cid, uid);
             send_crypto_coin_view(state, bot, ui_cid, cid, &ticker, mid).await;

@@ -67,10 +67,10 @@ pub fn parse_chat_token(bot_token: &str, raw_token: &str) -> Option<i64> {
     if let Some(stripped) = token.strip_prefix("v2_") {
         token = stripped;
     }
-    if token.len() < 16 || token.len() > 64 {
+    if !token.is_ascii() || token.len() < 16 || token.len() > 64 {
         return None;
     }
-    let first = token.chars().next()?;
+    let first = token.as_bytes()[0] as char;
     if first != 'g' && first != 'p' {
         return None;
     }
@@ -218,7 +218,7 @@ impl RateLimiter {
 
     pub fn allow(&self, key: &str) -> bool {
         let now = Instant::now();
-        let mut map = self.hits.lock().unwrap();
+        let mut map = self.hits.lock().unwrap_or_else(|e| e.into_inner());
         if !map.contains_key(key) && map.len() > 5000 {
             map.clear();
         }

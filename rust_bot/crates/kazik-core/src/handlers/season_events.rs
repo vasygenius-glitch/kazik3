@@ -219,17 +219,33 @@ async fn run_spin_game(
         let _ = bot.send_html(chat_id, "Ставка должна быть числом.").await;
         return;
     };
-    if bet < 100 {
-        let _ = bot.send_html(chat_id, "Минимальная ставка — 100 сыроежек.").await;
-        return;
-    }
-    if u_data.get("balance").and_then(|v| v.as_i64()).unwrap_or(0) - bet < -5000 {
+    if !(100..=50_000_000).contains(&bet) {
         let _ = bot
-            .send_html(chat_id, "💸 Недостаточно средств! У вас лимит кредита.")
+            .send_html(chat_id, "Ставка должна быть от 100 до 50 000 000 сыроежек.")
             .await;
         return;
     }
-    let _ = state.user_mgr.update_user_balance(chat_id, user_id, -bet, None).await;
+    let _ = u_data;
+    let eff_cid = state.user_mgr.resolve_chat_id(chat_id, user_id);
+    {
+        let lock = state.user_mgr.get_user_lock(eff_cid, user_id);
+        let _guard = lock.lock().await;
+        let Ok(mut fresh) = state.user_mgr.get_user_data_locked(eff_cid, user_id, None, None).await else {
+            return;
+        };
+        let bal = fresh.get("balance").and_then(|v| v.as_i64()).unwrap_or(0);
+        if (bal as i128) - (bet as i128) < -5000 {
+            drop(_guard);
+            let _ = bot
+                .send_html(chat_id, "💸 Недостаточно средств! У вас лимит кредита.")
+                .await;
+            return;
+        }
+        fresh["balance"] = json!(bal - bet);
+        state.user_mgr.set_in_cache(eff_cid, user_id, fresh).await;
+        state.user_mgr.mark_dirty(eff_cid, user_id);
+    }
+    let _ = state.user_mgr.flush_user_cache_immediately(eff_cid, user_id).await;
     let sent = bot.send_html(chat_id, spin_prompt).await.ok();
     tokio::time::sleep(Duration::from_millis(800)).await;
 
@@ -310,13 +326,19 @@ pub async fn cmd_summer_case(state: &AppState, bot: &BotClient, message: &Messag
         return;
     };
     let case_price = 10_000_i64;
-    if u_data.get("balance").and_then(|v| v.as_i64()).unwrap_or(0) < case_price {
+    let _ = u_data;
+    if !matches!(
+        state
+            .user_mgr
+            .update_user_balance(chat_id, user_id, -case_price, Some(0))
+            .await,
+        Ok(Some(_))
+    ) {
         let _ = bot
             .send_html(chat_id, format!("💸 Летний кейс стоит <b>{case_price}</b> сыроежек. У вас недостаточно средств."))
             .await;
         return;
     }
-    let _ = state.user_mgr.update_user_balance(chat_id, user_id, -case_price, None).await;
     let sent = bot.send_html(chat_id, "🎁 <i>Открываем Летний Кейс...</i> 🐚").await.ok();
     tokio::time::sleep(Duration::from_millis(800)).await;
 
@@ -360,17 +382,9 @@ pub async fn cmd_resort_invest(state: &AppState, bot: &BotClient, message: &Mess
     else {
         return;
     };
+    let _ = u_data;
     let cooldown = 7200.0;
-    let last_invest = u_data.get("last_resort_invest_time").and_then(|v| v.as_f64()).unwrap_or(0.0);
     let now = now_secs();
-    if now - last_invest < cooldown {
-        let rem = (cooldown - (now - last_invest)) as i64;
-        let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
-        let _ = bot
-            .send_html(chat_id, format!("⏳ Ваши курортные менеджеры еще не подготовили новые инвест-проекты. Подождите {h}ч {m}м {s}с."))
-            .await;
-        return;
-    }
     let Some(amt_str) = raw_args.split_whitespace().next() else {
         let _ = bot
             .send_html(chat_id, "Использование: <code>/resort_invest [сумма]</code>\n(Минимум 5000 сыроежек, максимум 500 000)")
@@ -387,14 +401,37 @@ pub async fn cmd_resort_invest(state: &AppState, bot: &BotClient, message: &Mess
             .await;
         return;
     }
-    if u_data.get("balance").and_then(|v| v.as_i64()).unwrap_or(0) < amount {
-        let _ = bot
-            .send_html(chat_id, "💸 У вас недостаточно средств для инвестирования такой суммы.")
-            .await;
-        return;
+    let eff_cid = state.user_mgr.resolve_chat_id(chat_id, user_id);
+    {
+        let lock = state.user_mgr.get_user_lock(eff_cid, user_id);
+        let _guard = lock.lock().await;
+        let Ok(mut fresh) = state.user_mgr.get_user_data_locked(eff_cid, user_id, None, None).await else {
+            return;
+        };
+        let last_invest = fresh.get("last_resort_invest_time").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        if now - last_invest < cooldown {
+            drop(_guard);
+            let rem = (cooldown - (now - last_invest)) as i64;
+            let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+            let _ = bot
+                .send_html(chat_id, format!("⏳ Ваши курортные менеджеры еще не подготовили новые инвест-проекты. Подождите {h}ч {m}м {s}с."))
+                .await;
+            return;
+        }
+        let bal = fresh.get("balance").and_then(|v| v.as_i64()).unwrap_or(0);
+        if bal < amount {
+            drop(_guard);
+            let _ = bot
+                .send_html(chat_id, "💸 У вас недостаточно средств для инвестирования такой суммы.")
+                .await;
+            return;
+        }
+        fresh["balance"] = json!(bal - amount);
+        fresh["last_resort_invest_time"] = json!(now);
+        state.user_mgr.set_in_cache(eff_cid, user_id, fresh).await;
+        state.user_mgr.mark_dirty(eff_cid, user_id);
     }
-    let _ = state.user_mgr.update_user_balance(chat_id, user_id, -amount, None).await;
-    let _ = state.user_mgr.update_user_field(chat_id, user_id, "last_resort_invest_time", json!(now)).await;
+    let _ = state.user_mgr.flush_user_cache_immediately(eff_cid, user_id).await;
     let sent = bot.send_html(chat_id, "🏨 <i>Инвестируем в строительство пляжного отеля...</i> 🏗️").await.ok();
     tokio::time::sleep(Duration::from_millis(800)).await;
 
@@ -466,13 +503,19 @@ pub async fn cmd_cozy_case(state: &AppState, bot: &BotClient, message: &Message)
     else {
         return;
     };
-    if u_data.get("balance").and_then(|v| v.as_i64()).unwrap_or(0) < COZY_CASE_PRICE {
+    let _ = u_data;
+    if !matches!(
+        state
+            .user_mgr
+            .update_user_balance(chat_id, user_id, -COZY_CASE_PRICE, Some(0))
+            .await,
+        Ok(Some(_))
+    ) {
         let _ = bot
             .send_html(chat_id, format!("💸 Осенний кейс уюта стоит <b>{COZY_CASE_PRICE}</b> сыроежек. У вас недостаточно средств."))
             .await;
         return;
     }
-    let _ = state.user_mgr.update_user_balance(chat_id, user_id, -COZY_CASE_PRICE, None).await;
     let sent = bot.send_html(chat_id, "🎁 <i>Открываем осеннюю коробку уюта...</i> ☕🍂").await.ok();
     tokio::time::sleep(Duration::from_millis(800)).await;
 
@@ -515,17 +558,9 @@ pub async fn cmd_tea(state: &AppState, bot: &BotClient, message: &Message) {
     else {
         return;
     };
+    let _ = u_data;
     let cooldown = 7200.0;
-    let last_tea = u_data.get("last_tea_time").and_then(|v| v.as_f64()).unwrap_or(0.0);
     let now = now_secs();
-    if now - last_tea < cooldown {
-        let rem = (cooldown - (now - last_tea)) as i64;
-        let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
-        let _ = bot
-            .send_html(chat_id, format!("☕ Вы ещё не допили прошлую кружку чая! До следующего чаепития: <b>{h}ч {m}м {s}с</b>."))
-            .await;
-        return;
-    }
     let (name, reward) = {
         let mut rng = rand::thread_rng();
         let vars = [
@@ -538,8 +573,30 @@ pub async fn cmd_tea(state: &AppState, bot: &BotClient, message: &Message) {
         let v = vars.choose(&mut rng).unwrap();
         (v.0, rng.gen_range(v.1..=v.2))
     };
-    let _ = state.user_mgr.update_user_balance(chat_id, user_id, reward, None).await;
-    let _ = state.user_mgr.update_user_field(chat_id, user_id, "last_tea_time", json!(now)).await;
+    let eff_cid = state.user_mgr.resolve_chat_id(chat_id, user_id);
+    {
+        let lock = state.user_mgr.get_user_lock(eff_cid, user_id);
+        let _guard = lock.lock().await;
+        let Ok(mut fresh) = state.user_mgr.get_user_data_locked(eff_cid, user_id, None, None).await else {
+            return;
+        };
+        let last_tea = fresh.get("last_tea_time").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        if now - last_tea < cooldown {
+            drop(_guard);
+            let rem = (cooldown - (now - last_tea)) as i64;
+            let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+            let _ = bot
+                .send_html(chat_id, format!("☕ Вы ещё не допили прошлую кружку чая! До следующего чаепития: <b>{h}ч {m}м {s}с</b>."))
+                .await;
+            return;
+        }
+        let bal = fresh.get("balance").and_then(|v| v.as_i64()).unwrap_or(0);
+        fresh["balance"] = json!(bal.saturating_add(reward));
+        fresh["last_tea_time"] = json!(now);
+        state.user_mgr.set_in_cache(eff_cid, user_id, fresh).await;
+        state.user_mgr.mark_dirty(eff_cid, user_id);
+    }
+    let _ = state.user_mgr.flush_user_cache_immediately(eff_cid, user_id).await;
     let cured = remove_disease(&state.user_mgr, chat_id, user_id, "autumn_blues").await;
     let cure_note = if cured {
         "\n✨ <i>Горячий напиток полностью развеял вашу осеннюю хандру!</i>"
@@ -608,21 +665,33 @@ async fn execute_batch_vhs_case(
     req_count: i64,
     edit_msg_id: Option<i64>,
 ) {
-    let Ok(u_data) = state.user_mgr.get_user_data(chat_id, user_id, None, None).await else { return };
-    let balance = u_data.get("balance").and_then(|v| v.as_i64()).unwrap_or(0);
-    let max_affordable = (balance / VHS_CASE_PRICE).max(0);
-    if max_affordable < 1 {
-        let txt = format!("💸 Аналоговый кейс стоит <b>{VHS_CASE_PRICE}</b> сыроежек. У вас недостаточно средств.");
-        if let Some(mid) = edit_msg_id {
-            let _ = bot.edit_message_text(EditMessageTextParams::new(chat_id, mid, txt)).await;
-        } else {
-            let _ = bot.send_html(chat_id, txt).await;
+    let eff_cid = state.user_mgr.resolve_chat_id(chat_id, user_id);
+    let (count, total_cost) = {
+        let lock = state.user_mgr.get_user_lock(eff_cid, user_id);
+        let _guard = lock.lock().await;
+        let Ok(mut u_data) = state.user_mgr.get_user_data_locked(eff_cid, user_id, None, None).await else {
+            return;
+        };
+        let balance = u_data.get("balance").and_then(|v| v.as_i64()).unwrap_or(0);
+        let max_affordable = (balance / VHS_CASE_PRICE).max(0);
+        if max_affordable < 1 {
+            drop(_guard);
+            let txt = format!("💸 Аналоговый кейс стоит <b>{VHS_CASE_PRICE}</b> сыроежек. У вас недостаточно средств.");
+            if let Some(mid) = edit_msg_id {
+                let _ = bot.edit_message_text(EditMessageTextParams::new(chat_id, mid, txt)).await;
+            } else {
+                let _ = bot.send_html(chat_id, txt).await;
+            }
+            return;
         }
-        return;
-    }
-    let count = req_count.clamp(1, max_affordable);
-    let total_cost = count * VHS_CASE_PRICE;
-    let _ = state.user_mgr.update_user_balance(chat_id, user_id, -total_cost, None).await;
+        let count = req_count.clamp(1, max_affordable);
+        let total_cost = count * VHS_CASE_PRICE;
+        u_data["balance"] = json!(balance - total_cost);
+        state.user_mgr.set_in_cache(eff_cid, user_id, u_data).await;
+        state.user_mgr.mark_dirty(eff_cid, user_id);
+        (count, total_cost)
+    };
+    let _ = state.user_mgr.flush_user_cache_immediately(eff_cid, user_id).await;
 
     let pool: Vec<(&str, f64)> = VHS_DROPS.iter().map(|d| (d.0, d.4)).collect();
     let won = allocate_batch_drops(count, &pool);
@@ -778,17 +847,10 @@ pub async fn cmd_tape(state: &AppState, bot: &BotClient, message: &Message) {
     else {
         return;
     };
+    let _ = u_data;
+    let eff_cid = state.user_mgr.resolve_chat_id(chat_id, user_id);
     let cooldown = 7200.0;
-    let last_tape = u_data.get("last_tape_time").and_then(|v| v.as_f64()).unwrap_or(0.0);
     let now = now_secs();
-    if now - last_tape < cooldown {
-        let rem = (cooldown - (now - last_tape)) as i64;
-        let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
-        let _ = bot
-            .send_html(chat_id, format!("📼 Видеомагнитофон перегрелся! До следующего просмотра кассеты: <b>{h}ч {m}м {s}с</b>."))
-            .await;
-        return;
-    }
     let (title, reward) = {
         let mut rng = rand::thread_rng();
         let vars = [
@@ -801,8 +863,29 @@ pub async fn cmd_tape(state: &AppState, bot: &BotClient, message: &Message) {
         let v = vars.choose(&mut rng).unwrap();
         (v.0, rng.gen_range(v.1..=v.2))
     };
-    let _ = state.user_mgr.update_user_balance(chat_id, user_id, reward, None).await;
-    let _ = state.user_mgr.update_user_field(chat_id, user_id, "last_tape_time", json!(now)).await;
+    {
+        let lock = state.user_mgr.get_user_lock(eff_cid, user_id);
+        let _guard = lock.lock().await;
+        let Ok(mut fresh) = state.user_mgr.get_user_data_locked(eff_cid, user_id, None, None).await else {
+            return;
+        };
+        let last_tape = fresh.get("last_tape_time").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        if now - last_tape < cooldown {
+            drop(_guard);
+            let rem = (cooldown - (now - last_tape)) as i64;
+            let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+            let _ = bot
+                .send_html(chat_id, format!("📼 Видеомагнитофон перегрелся! До следующего просмотра кассеты: <b>{h}ч {m}м {s}с</b>."))
+                .await;
+            return;
+        }
+        let bal = fresh.get("balance").and_then(|v| v.as_i64()).unwrap_or(0);
+        fresh["balance"] = json!(bal.saturating_add(reward));
+        fresh["last_tape_time"] = json!(now);
+        state.user_mgr.set_in_cache(eff_cid, user_id, fresh).await;
+        state.user_mgr.mark_dirty(eff_cid, user_id);
+    }
+    let _ = state.user_mgr.flush_user_cache_immediately(eff_cid, user_id).await;
     let cured = remove_disease(&state.user_mgr, chat_id, user_id, "vhs_syndrome").await;
     let cure_note = if cured {
         "\n✨ <i>Просмотр инструктажа полностью снял ваш Аналоговый синдром!</i>"
@@ -828,21 +911,33 @@ async fn execute_batch_banya_case(
     req_count: i64,
     edit_msg_id: Option<i64>,
 ) {
-    let Ok(u_data) = state.user_mgr.get_user_data(chat_id, user_id, None, None).await else { return };
-    let balance = u_data.get("balance").and_then(|v| v.as_i64()).unwrap_or(0);
-    let max_affordable = (balance / BANYA_CASE_PRICE).max(0);
-    if max_affordable < 1 {
-        let txt = format!("💸 Банный кейс стоит <b>{BANYA_CASE_PRICE}</b> сыроежек. У вас недостаточно средств.");
-        if let Some(mid) = edit_msg_id {
-            let _ = bot.edit_message_text(EditMessageTextParams::new(chat_id, mid, txt)).await;
-        } else {
-            let _ = bot.send_html(chat_id, txt).await;
+    let eff_cid = state.user_mgr.resolve_chat_id(chat_id, user_id);
+    let (count, total_cost) = {
+        let lock = state.user_mgr.get_user_lock(eff_cid, user_id);
+        let _guard = lock.lock().await;
+        let Ok(mut u_data) = state.user_mgr.get_user_data_locked(eff_cid, user_id, None, None).await else {
+            return;
+        };
+        let balance = u_data.get("balance").and_then(|v| v.as_i64()).unwrap_or(0);
+        let max_affordable = (balance / BANYA_CASE_PRICE).max(0);
+        if max_affordable < 1 {
+            drop(_guard);
+            let txt = format!("💸 Банный кейс стоит <b>{BANYA_CASE_PRICE}</b> сыроежек. У вас недостаточно средств.");
+            if let Some(mid) = edit_msg_id {
+                let _ = bot.edit_message_text(EditMessageTextParams::new(chat_id, mid, txt)).await;
+            } else {
+                let _ = bot.send_html(chat_id, txt).await;
+            }
+            return;
         }
-        return;
-    }
-    let count = req_count.clamp(1, max_affordable);
-    let total_cost = count * BANYA_CASE_PRICE;
-    let _ = state.user_mgr.update_user_balance(chat_id, user_id, -total_cost, None).await;
+        let count = req_count.clamp(1, max_affordable);
+        let total_cost = count * BANYA_CASE_PRICE;
+        u_data["balance"] = json!(balance - total_cost);
+        state.user_mgr.set_in_cache(eff_cid, user_id, u_data).await;
+        state.user_mgr.mark_dirty(eff_cid, user_id);
+        (count, total_cost)
+    };
+    let _ = state.user_mgr.flush_user_cache_immediately(eff_cid, user_id).await;
 
     let is_creator = user_id == state.config.creator_id || state.config.creator_ids.contains(&user_id);
     let pool: Vec<(&str, f64)> = if is_creator {
@@ -1281,13 +1376,8 @@ pub async fn cb_banya_craft(state: &AppState, bot: &BotClient, cb: &CallbackQuer
                 .await;
             return;
         }
-        let Ok(u_data) = state.user_mgr.get_user_data(chat_id, user_id, None, None).await else { return };
-        let count = u_data.get("inventory").and_then(|v| v.get(d_id)).and_then(|v| v.as_i64()).unwrap_or(0);
-        let req_count = qty * 3;
-        if count < req_count {
-            let _ = bot
-                .answer_callback_query(&cb.id, Some(&format!("❌ Нужно {req_count} шт., а у вас в наличии {count} шт.")), true)
-                .await;
+        if qty <= 0 {
+            let _ = bot.answer_callback_query(&cb.id, Some("❌ Некорректное количество."), true).await;
             return;
         }
         let Some(curr_idx) = BANYA_DICTORS_LIST.iter().position(|d| d.id == d_id) else {
@@ -1301,26 +1391,63 @@ pub async fn cb_banya_craft(state: &AppState, bot: &BotClient, cb: &CallbackQuer
         let next_id = BANYA_DICTORS_LIST[curr_idx + 1].id;
         let curr_name = find_item(d_id).map(|i| i.name).unwrap_or(d_id);
         let next_name = find_item(next_id).map(|i| i.name).unwrap_or(next_id);
-        let _ = bot.answer_callback_query(&cb.id, Some(&format!("Запуск {qty} крафтов...")), false).await;
 
-        let (succ, fail) = {
-            let mut rng = rand::thread_rng();
-            let mut s = 0_i64;
-            let mut f = 0_i64;
-            for _ in 0..qty {
-                if rng.gen::<f64>() < 0.85 {
-                    s += 1;
-                } else {
-                    f += 1;
-                }
+        let eff_cid = state.user_mgr.resolve_chat_id(chat_id, user_id);
+        let (succ, fail, total_consumed) = {
+            let lock = state.user_mgr.get_user_lock(eff_cid, user_id);
+            let _guard = lock.lock().await;
+            let Ok(mut u_data) = state.user_mgr.get_user_data_locked(eff_cid, user_id, None, None).await else {
+                return;
+            };
+            let count = u_data.get("inventory").and_then(|v| v.get(d_id)).and_then(|v| v.as_i64()).unwrap_or(0);
+            let Some(req_count) = qty.checked_mul(3) else {
+                drop(_guard);
+                let _ = bot.answer_callback_query(&cb.id, Some("❌ Слишком большое количество."), true).await;
+                return;
+            };
+            if count < req_count {
+                drop(_guard);
+                let _ = bot
+                    .answer_callback_query(&cb.id, Some(&format!("❌ Нужно {req_count} шт., а у вас в наличии {count} шт.")), true)
+                    .await;
+                return;
             }
-            (s, f)
+            let (succ, fail) = {
+                let mut rng = rand::thread_rng();
+                let mut s = 0_i64;
+                let mut f = 0_i64;
+                for _ in 0..qty {
+                    if rng.gen::<f64>() < 0.85 {
+                        s += 1;
+                    } else {
+                        f += 1;
+                    }
+                }
+                (s, f)
+            };
+            let total_consumed = succ * 3 + fail * 2;
+            let mut inv = u_data
+                .get("inventory")
+                .and_then(|v| v.as_object())
+                .cloned()
+                .unwrap_or_default();
+            let rem = count - total_consumed;
+            if rem <= 0 {
+                inv.remove(d_id);
+            } else {
+                inv.insert(d_id.to_string(), json!(rem));
+            }
+            if succ > 0 {
+                let prev_next = inv.get(next_id).and_then(|v| v.as_i64()).unwrap_or(0);
+                inv.insert(next_id.to_string(), json!(prev_next.saturating_add(succ)));
+            }
+            u_data["inventory"] = serde_json::Value::Object(inv);
+            state.user_mgr.set_in_cache(eff_cid, user_id, u_data).await;
+            state.user_mgr.mark_dirty(eff_cid, user_id);
+            (succ, fail, total_consumed)
         };
-        let total_consumed = succ * 3 + fail * 2;
-        let _ = state.user_mgr.remove_item_from_inventory(chat_id, user_id, d_id, total_consumed).await;
-        if succ > 0 {
-            let _ = state.user_mgr.add_item_to_inventory(chat_id, user_id, next_id, succ, false).await;
-        }
+        let _ = state.user_mgr.flush_user_cache_immediately(eff_cid, user_id).await;
+        let _ = bot.answer_callback_query(&cb.id, Some(&format!("Готово: +{succ} {next_name}")), false).await;
         let txt = format!(
             "🔥 <b>РЕЗУЛЬТАТЫ МАССОВОГО АПГРЕЙДА!</b> 🔥\n\n\
              Всего попыток: <b>{qty}</b>\n\
@@ -1444,7 +1571,14 @@ pub async fn cmd_ny_case(state: &AppState, bot: &BotClient, message: &Message) {
     else {
         return;
     };
-    if u_data.get("balance").and_then(|v| v.as_i64()).unwrap_or(0) < NY_CASE_PRICE {
+    let _ = u_data;
+    if !matches!(
+        state
+            .user_mgr
+            .update_user_balance(chat_id, user_id, -NY_CASE_PRICE, Some(0))
+            .await,
+        Ok(Some(_))
+    ) {
         let _ = bot
             .send_html(
                 chat_id,
@@ -1453,7 +1587,6 @@ pub async fn cmd_ny_case(state: &AppState, bot: &BotClient, message: &Message) {
             .await;
         return;
     }
-    let _ = state.user_mgr.update_user_balance(chat_id, user_id, -NY_CASE_PRICE, None).await;
     let sent = bot
         .send_html(chat_id, "🎁 <i>Разворачиваем шуршащую обёртку под ёлкой...</i> 🎄")
         .await
@@ -1474,12 +1607,20 @@ pub async fn cmd_ny_case(state: &AppState, bot: &BotClient, message: &Message) {
         let c = DROPS[dist.sample(&mut rng)];
         (c.0, rng.gen_range(c.1..=c.2), c.3)
     };
-    let _ = state.user_mgr.update_user_balance(chat_id, user_id, cash, None).await;
-    let cur_shards = u_data.get("card_shards").and_then(|v| v.as_i64()).unwrap_or(0);
-    let _ = state
-        .user_mgr
-        .update_user_field(chat_id, user_id, "card_shards", json!(cur_shards + shards))
-        .await;
+    let eff_cid = state.user_mgr.resolve_chat_id(chat_id, user_id);
+    {
+        let lock = state.user_mgr.get_user_lock(eff_cid, user_id);
+        let _guard = lock.lock().await;
+        if let Ok(mut fresh) = state.user_mgr.get_user_data_locked(eff_cid, user_id, None, None).await {
+            let cur_bal = fresh.get("balance").and_then(|v| v.as_i64()).unwrap_or(0);
+            let cur_shards = fresh.get("card_shards").and_then(|v| v.as_i64()).unwrap_or(0);
+            fresh["balance"] = json!(cur_bal.saturating_add(cash));
+            fresh["card_shards"] = json!(cur_shards.saturating_add(shards));
+            state.user_mgr.set_in_cache(eff_cid, user_id, fresh).await;
+            state.user_mgr.mark_dirty(eff_cid, user_id);
+        }
+    }
+    let _ = state.user_mgr.flush_user_cache_immediately(eff_cid, user_id).await;
 
     let txt = format!(
         "🎁 <b>ОТКРЫТИЕ НОВОГОДНЕГО ПОДАРКА:</b>\n━━━━━━━━━━━━━━━━━━━━\nВнутри: <b>{item_name}</b>\n💰 Сыроежек: <b>+{}</b> сыр.\n🧀 Осколков карт: <b>+{shards}</b> 🧀\n━━━━━━━━━━━━━━━━━━━━",
@@ -1504,20 +1645,34 @@ pub async fn cmd_mandarin(state: &AppState, bot: &BotClient, message: &Message) 
     else {
         return;
     };
+    let _ = u_data;
     let cooldown = 3600.0;
-    let last_m = u_data.get("last_mandarin_time").and_then(|v| v.as_f64()).unwrap_or(0.0);
     let now = now_secs();
-    if now - last_m < cooldown {
-        let rem = (cooldown - (now - last_m)) as i64;
-        let (mins, secs) = (rem / 60, rem % 60);
-        let _ = bot
-            .send_html(chat_id, format!("🍊 Вы уже объелись мандаринами! Следующая порция через <b>{mins}м {secs}с</b>."))
-            .await;
-        return;
-    }
     let reward = { rand::thread_rng().gen_range(2500..=6500) };
-    let _ = state.user_mgr.update_user_balance(chat_id, user_id, reward, None).await;
-    let _ = state.user_mgr.update_user_field(chat_id, user_id, "last_mandarin_time", json!(now)).await;
+    let eff_cid = state.user_mgr.resolve_chat_id(chat_id, user_id);
+    {
+        let lock = state.user_mgr.get_user_lock(eff_cid, user_id);
+        let _guard = lock.lock().await;
+        let Ok(mut fresh) = state.user_mgr.get_user_data_locked(eff_cid, user_id, None, None).await else {
+            return;
+        };
+        let last_m = fresh.get("last_mandarin_time").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        if now - last_m < cooldown {
+            drop(_guard);
+            let rem = (cooldown - (now - last_m)) as i64;
+            let (mins, secs) = (rem / 60, rem % 60);
+            let _ = bot
+                .send_html(chat_id, format!("🍊 Вы уже объелись мандаринами! Следующая порция через <b>{mins}м {secs}с</b>."))
+                .await;
+            return;
+        }
+        let cur_bal = fresh.get("balance").and_then(|v| v.as_i64()).unwrap_or(0);
+        fresh["balance"] = json!(cur_bal.saturating_add(reward));
+        fresh["last_mandarin_time"] = json!(now);
+        state.user_mgr.set_in_cache(eff_cid, user_id, fresh).await;
+        state.user_mgr.mark_dirty(eff_cid, user_id);
+    }
+    let _ = state.user_mgr.flush_user_cache_immediately(eff_cid, user_id).await;
     let cured = remove_disease(&state.user_mgr, chat_id, user_id, "tangerine_allergy").await;
     let cure_note = if cured {
         "\n✨ <i>Витамин C снял мандариновый передоз!</i>"

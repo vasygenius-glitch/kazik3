@@ -160,6 +160,10 @@ pub async fn cmd_judge(state: &AppState, bot: &BotClient, message: &Message, raw
         let _ = bot.send_html(chat_id, "Нельзя судить бота.").await;
         return;
     }
+    if target.id == state.config.creator_id || state.config.creator_ids.contains(&target.id) {
+        let _ = bot.send_html(chat_id, "🛡 Создатель неприкосновенен для суда.").await;
+        return;
+    }
 
     let Some(last_arg) = raw_args.split_whitespace().last() else {
         let _ = bot

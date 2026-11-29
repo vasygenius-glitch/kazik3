@@ -334,6 +334,8 @@ pub async fn cb_rps_confirm(state: &AppState, bot: &BotClient, cb: &CallbackQuer
                 ts: now_secs(),
             },
         );
+    } else {
+        let _ = state.user_mgr.update_user_balance(chat_id, user_id, bet, None).await;
     }
     state.confirm_locks.release(chat_id, msg_id);
     let _ = bot.answer_callback_query(&cb.id, None, false).await;
@@ -430,6 +432,7 @@ pub async fn cb_rps_again(state: &AppState, bot: &BotClient, cb: &CallbackQuery)
         sent.message_id
     } else {
         state.pending_rps_bets.remove(&key);
+        let _ = state.user_mgr.update_user_balance(chat_id, uid, bet, None).await;
         return;
     };
 

@@ -542,7 +542,7 @@ pub async fn cmd_poker(state: &AppState, bot: &BotClient, message: &Message, arg
     }
 
     let bal = data.get("balance").and_then(|v| v.as_i64()).unwrap_or(0);
-    if bal - bet < CREDIT_LIMIT {
+    if (bal as i128) - (bet as i128) < (CREDIT_LIMIT as i128) {
         let _ = bot
             .send_html(
                 chat_id,
@@ -575,6 +575,12 @@ pub async fn cb_poker_confirm(state: &AppState, bot: &BotClient, cb: &CallbackQu
             return;
         }
     }
+    if !(MIN_BET..=MAX_BET).contains(&bet) {
+        let _ = bot
+            .answer_callback_query(&cb.id, Some("⚠️ Некорректная ставка."), true)
+            .await;
+        return;
+    }
 
     let chat_id = msg.chat.id;
     let user_id = cb.from.id;
@@ -587,10 +593,31 @@ pub async fn cb_poker_confirm(state: &AppState, bot: &BotClient, cb: &CallbackQu
     }
 
     let full_name = escape_html(&cb.from.full_name());
-    let _ = state
+    let Ok(udata) = state
         .user_mgr
         .get_user_data(chat_id, user_id, Some(&full_name), cb.from.username.as_deref())
-        .await;
+        .await
+    else {
+        state.confirm_locks.release(chat_id, msg_id);
+        return;
+    };
+    if udata.get("is_banned").and_then(|v| v.as_bool()).unwrap_or(false) {
+        state.confirm_locks.release(chat_id, msg_id);
+        let _ = bot
+            .answer_callback_query(&cb.id, Some("⛔ Вы заблокированы."), true)
+            .await;
+        return;
+    }
+    let active =
+        get_active_diseases(&state.db, &state.cache, &state.user_mgr, chat_id, user_id, Some(&udata))
+            .await;
+    if active.iter().any(|d| d == "gonorrhea") {
+        state.confirm_locks.release(chat_id, msg_id);
+        let _ = bot
+            .answer_callback_query(&cb.id, Some("🦠 Крупье брезгует вами! Лечитесь."), true)
+            .await;
+        return;
+    }
 
     if !matches!(
         state
@@ -657,10 +684,14 @@ pub async fn cb_poker_confirm(state: &AppState, bot: &BotClient, cb: &CallbackQu
     } else {
         false
     };
-    if !edited {
-        let _ = bot
+    if !edited
+        && bot
             .send_message(SendMessageParams::new(chat_id, screen).markup(Some(kb)))
-            .await;
+            .await
+            .is_err()
+    {
+        state.active_poker_games.remove(&(chat_id, user_id));
+        let _ = state.user_mgr.update_user_balance(chat_id, user_id, bet, None).await;
     }
 
     state.confirm_locks.release(chat_id, msg_id);
@@ -689,6 +720,10 @@ pub async fn cb_poker_action(state: &AppState, bot: &BotClient, cb: &CallbackQue
             let _ = bot.answer_callback_query(&cb.id, None, false).await;
             return;
         };
+        if !(MIN_BET..=MAX_BET).contains(&bet) {
+            let _ = bot.answer_callback_query(&cb.id, Some("⚠️ Некорректная ставка."), true).await;
+            return;
+        }
         let full_name = escape_html(&cb.from.full_name());
         let Ok(udata) = state
             .user_mgr
@@ -707,8 +742,15 @@ pub async fn cb_poker_action(state: &AppState, bot: &BotClient, cb: &CallbackQue
                 .await;
             return;
         }
+        let active = get_active_diseases(&state.db, &state.cache, &state.user_mgr, chat_id, user_id, Some(&udata)).await;
+        if active.iter().any(|d| d == "gonorrhea") {
+            let _ = bot
+                .answer_callback_query(&cb.id, Some("🦠 Крупье брезгует вами! Лечитесь."), true)
+                .await;
+            return;
+        }
         let bal = udata.get("balance").and_then(|v| v.as_i64()).unwrap_or(0);
-        if bal - bet < CREDIT_LIMIT {
+        if (bal as i128) - (bet as i128) < (CREDIT_LIMIT as i128) {
             let _ = bot
                 .answer_callback_query(&cb.id, Some("💳 Недостаточно средств для повтора."), true)
                 .await;
@@ -746,44 +788,56 @@ pub async fn cb_poker_action(state: &AppState, bot: &BotClient, cb: &CallbackQue
         return;
     }
 
-    if data.starts_with("poker_hold_") {
-        let Some(index) = data.split('_').last().and_then(|s| s.parse::<usize>().ok()) else {
+    if let Some(raw) = data.strip_prefix("poker_hold_") {
+        let Some((gid, idx_str)) = raw.rsplit_once('_') else {
             let _ = bot.answer_callback_query(&cb.id, None, false).await;
             return;
         };
-        let (screen, kb, is_held_now) = {
+        let Some(index) = idx_str.parse::<usize>().ok().filter(|&i| i < HAND_SIZE) else {
+            let _ = bot.answer_callback_query(&cb.id, None, false).await;
+            return;
+        };
+        let hold_res = {
             let Some(mut sess) = state.active_poker_games.get_mut(&(chat_id, user_id)) else {
                 return;
             };
-            let is_held_now = if let Some(pos) = sess.held_indices.iter().position(|&x| x == index) {
-                sess.held_indices.remove(pos);
-                false
+            if sess.game_id != gid {
+                None
             } else {
-                sess.held_indices.push(index);
-                sess.held_indices.sort_unstable();
-                true
-            };
-            let cnt = sess.held_indices.len();
-            let status = if cnt == 0 {
-                "🔄 Все карты будут сброшены — полная замена руки.".to_string()
-            } else if cnt == HAND_SIZE {
-                "🔒 Все 5 карт удержаны — замены не будет.".to_string()
-            } else {
-                format!(
-                    "🔒 Удержано: <b>{cnt}/5</b>. Заменим <b>{}</b> карт(ы).",
-                    HAND_SIZE - cnt
-                )
-            };
-            let scr = game_screen_text(
-                &sess.cards,
-                &sess.held_indices,
-                &sess.full_name,
-                sess.bet,
-                &status,
-                false,
-            );
-            let kb = poker_keyboard(&sess.game_id, &sess.held_indices);
-            (scr, kb, is_held_now)
+                let is_held_now = if let Some(pos) = sess.held_indices.iter().position(|&x| x == index) {
+                    sess.held_indices.remove(pos);
+                    false
+                } else {
+                    sess.held_indices.push(index);
+                    sess.held_indices.sort_unstable();
+                    true
+                };
+                let cnt = sess.held_indices.len();
+                let status = if cnt == 0 {
+                    "🔄 Все карты будут сброшены — полная замена руки.".to_string()
+                } else if cnt == HAND_SIZE {
+                    "🔒 Все 5 карт удержаны — замены не будет.".to_string()
+                } else {
+                    format!(
+                        "🔒 Удержано: <b>{cnt}/5</b>. Заменим <b>{}</b> карт(ы).",
+                        HAND_SIZE - cnt
+                    )
+                };
+                let scr = game_screen_text(
+                    &sess.cards,
+                    &sess.held_indices,
+                    &sess.full_name,
+                    sess.bet,
+                    &status,
+                    false,
+                );
+                let kb = poker_keyboard(&sess.game_id, &sess.held_indices);
+                Some((scr, kb, is_held_now))
+            }
+        };
+        let Some((screen, kb, is_held_now)) = hold_res else {
+            let _ = bot.answer_callback_query(&cb.id, Some("⚠️ Эта партия устарела."), true).await;
+            return;
         };
         let _ = bot
             .edit_message_text(
@@ -798,23 +852,31 @@ pub async fn cb_poker_action(state: &AppState, bot: &BotClient, cb: &CallbackQue
         let _ = bot
             .answer_callback_query(&cb.id, Some(&toast), false)
             .await;
-    } else if data.starts_with("poker_reset_") {
-        let (screen, kb) = {
+    } else if let Some(gid) = data.strip_prefix("poker_reset_") {
+        let res = {
             let Some(mut sess) = state.active_poker_games.get_mut(&(chat_id, user_id)) else {
                 return;
             };
-            sess.held_indices.clear();
-            (
-                game_screen_text(
-                    &sess.cards,
-                    &[],
-                    &sess.full_name,
-                    sess.bet,
-                    "↺ Все метки сняты. Выберите карты заново.",
-                    true,
-                ),
-                poker_keyboard(&sess.game_id, &[]),
-            )
+            if sess.game_id != gid {
+                None
+            } else {
+                sess.held_indices.clear();
+                Some((
+                    game_screen_text(
+                        &sess.cards,
+                        &[],
+                        &sess.full_name,
+                        sess.bet,
+                        "↺ Все метки сняты. Выберите карты заново.",
+                        true,
+                    ),
+                    poker_keyboard(&sess.game_id, &[]),
+                ))
+            }
+        };
+        let Some((screen, kb)) = res else {
+            let _ = bot.answer_callback_query(&cb.id, Some("⚠️ Эта партия устарела."), true).await;
+            return;
         };
         let _ = bot
             .edit_message_text(
@@ -824,23 +886,31 @@ pub async fn cb_poker_action(state: &AppState, bot: &BotClient, cb: &CallbackQue
         let _ = bot
             .answer_callback_query(&cb.id, Some("❌ Все Hold-метки сняты."), false)
             .await;
-    } else if data.starts_with("poker_hint_") {
-        let (screen, kb) = {
+    } else if let Some(gid) = data.strip_prefix("poker_hint_") {
+        let res = {
             let Some(sess) = state.active_poker_games.get(&(chat_id, user_id)) else {
                 return;
             };
-            let hint = get_smart_hint(&sess.cards);
-            (
-                game_screen_text(
-                    &sess.cards,
-                    &sess.held_indices,
-                    &sess.full_name,
-                    sess.bet,
-                    &hint,
-                    true,
-                ),
-                poker_keyboard(&sess.game_id, &sess.held_indices),
-            )
+            if sess.game_id != gid {
+                None
+            } else {
+                let hint = get_smart_hint(&sess.cards);
+                Some((
+                    game_screen_text(
+                        &sess.cards,
+                        &sess.held_indices,
+                        &sess.full_name,
+                        sess.bet,
+                        &hint,
+                        true,
+                    ),
+                    poker_keyboard(&sess.game_id, &sess.held_indices),
+                ))
+            }
+        };
+        let Some((screen, kb)) = res else {
+            let _ = bot.answer_callback_query(&cb.id, Some("⚠️ Эта партия устарела."), true).await;
+            return;
         };
         let _ = bot
             .edit_message_text(
@@ -868,22 +938,30 @@ pub async fn cb_poker_action(state: &AppState, bot: &BotClient, cb: &CallbackQue
             .edit_message_text(EditMessageTextParams::new(chat_id, msg.message_id, body).markup(Some(kb)))
             .await;
         let _ = bot.answer_callback_query(&cb.id, None, false).await;
-    } else if data.starts_with("poker_back_") {
-        let (screen, kb) = {
+    } else if let Some(gid) = data.strip_prefix("poker_back_") {
+        let res = {
             let Some(sess) = state.active_poker_games.get(&(chat_id, user_id)) else {
                 return;
             };
-            (
-                game_screen_text(
-                    &sess.cards,
-                    &sess.held_indices,
-                    &sess.full_name,
-                    sess.bet,
-                    "🎯 Продолжайте игру — выберите карты для удержания.",
-                    true,
-                ),
-                poker_keyboard(&sess.game_id, &sess.held_indices),
-            )
+            if sess.game_id != gid {
+                None
+            } else {
+                Some((
+                    game_screen_text(
+                        &sess.cards,
+                        &sess.held_indices,
+                        &sess.full_name,
+                        sess.bet,
+                        "🎯 Продолжайте игру — выберите карты для удержания.",
+                        true,
+                    ),
+                    poker_keyboard(&sess.game_id, &sess.held_indices),
+                ))
+            }
+        };
+        let Some((screen, kb)) = res else {
+            let _ = bot.answer_callback_query(&cb.id, Some("⚠️ Эта партия устарела."), true).await;
+            return;
         };
         let _ = bot
             .edit_message_text(
@@ -891,9 +969,12 @@ pub async fn cb_poker_action(state: &AppState, bot: &BotClient, cb: &CallbackQue
             )
             .await;
         let _ = bot.answer_callback_query(&cb.id, None, false).await;
-    } else if data.starts_with("poker_draw_") {
-        let Some((_, sess)) = state.active_poker_games.remove(&(chat_id, user_id)) else {
-            let _ = bot.answer_callback_query(&cb.id, None, false).await;
+    } else if let Some(gid) = data.strip_prefix("poker_draw_") {
+        let Some((_, sess)) = state
+            .active_poker_games
+            .remove_if(&(chat_id, user_id), |_, s| s.game_id == gid)
+        else {
+            let _ = bot.answer_callback_query(&cb.id, Some("⚠️ Эта партия устарела."), true).await;
             return;
         };
         if sess.held_indices.len() < HAND_SIZE {

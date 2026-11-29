@@ -32,7 +32,10 @@ impl MiddlewareState {
             return true;
         }
         let now = Instant::now();
-        let mut q = self.cooldown_clicks.lock().unwrap();
+        let mut q = self
+            .cooldown_clicks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         while let Some((_, ts)) = q.front() {
             if now.duration_since(*ts).as_secs_f64() >= 0.8 {
                 q.pop_front();
@@ -180,11 +183,81 @@ pub async fn run_message_middlewares(
         return false;
     }
 
+    let is_creator = message
+        .from
+        .as_ref()
+        .is_some_and(|u| state.config.creator_ids.contains(&u.id));
+
     if message.chat.is_private() {
         if let Some(user) = &message.from {
             state.user_mgr.load_user_primary_chat(user.id).await;
         }
         if is_cmd {
+            if !is_creator && crate::utils::check_maintenance(&state.db, &state.cache).await {
+                let _ = bot
+                    .send_html(message.chat.id, "🛠 Бот на техническом обслуживании.")
+                    .await;
+                return false;
+            }
+            if let Some(user) = &message.from {
+                let eff_cid = state.user_mgr.resolve_chat_id(message.chat.id, user.id);
+                if eff_cid < 0 {
+                    if !is_creator && state.get_banned_chats(false).await.contains(&eff_cid) {
+                        let _ = bot
+                            .send_html(message.chat.id, "⛔️ Ваша привязанная группа заблокирована.")
+                            .await;
+                        return false;
+                    }
+                    let lower = text.trim().to_lowercase();
+                    let exempt = lower.starts_with("/зппп")
+                        || lower.starts_with("/heal")
+                        || lower.starts_with("/cure")
+                        || lower.starts_with("/start")
+                        || lower.starts_with("/help");
+                    if !exempt && !is_creator {
+                        let raw_name = user.full_name();
+                        if let Ok(u_data) = state
+                            .user_mgr
+                            .get_user_data(eff_cid, user.id, Some(&raw_name), user.username.as_deref())
+                            .await
+                        {
+                            let sick = get_active_diseases(
+                                &state.db,
+                                &state.cache,
+                                &state.user_mgr,
+                                eff_cid,
+                                user.id,
+                                Some(&u_data),
+                            )
+                            .await;
+                            if sick.iter().any(|d| d == "aids") {
+                                let _ = bot
+                                    .send_html(
+                                        message.chat.id,
+                                        "🦠 <b>СПИД:</b> Вы находитесь в реанимации. Все команды экономики и игр заблокированы! Вылечитесь через <code>/heal</code>.",
+                                    )
+                                    .await;
+                                return false;
+                            }
+                        }
+                    }
+                    if crate::lock_system::get_locked_chats(state).await.contains(&eff_cid) {
+                        if let Ok(bm) = bot.get_chat_member(eff_cid, bot.bot_id()).await {
+                            if matches!(bm.status.as_str(), "administrator" | "creator") {
+                                crate::lock_system::remove_lock(state, eff_cid).await;
+                            } else {
+                                let _ = bot
+                                    .send_html(
+                                        message.chat.id,
+                                        "⚠️ <b>Группа заблокирована:</b> боту нужны права администратора в вашей группе.",
+                                    )
+                                    .await;
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
             info!(
                 "[PM] user={} text={:?}",
                 message.from.as_ref().map(|u| u.id).unwrap_or(0),
@@ -194,6 +267,14 @@ pub async fn run_message_middlewares(
         return true;
     }
 
+    if message.chat.id < 0
+        && !is_creator
+        && state.get_banned_chats(false).await.contains(&message.chat.id)
+    {
+        debug!("Chat {} is banned", message.chat.id);
+        return false;
+    }
+
     if let Some(user) = &message.from {
         if message.chat.id < 0 {
             state.user_mgr.record_user_chat_activity(
@@ -201,6 +282,7 @@ pub async fn run_message_middlewares(
                 message.chat.id,
                 message.chat.title.as_deref(),
             );
+            // Open group usage by default: register any non-banned group into directory/whitelist
             let title = message.chat.title.as_deref().unwrap_or("Unknown Group");
             let wl = state.get_whitelist(false).await;
             if wl.get(&message.chat.id).map(String::as_str) != Some(title) {
@@ -209,23 +291,14 @@ pub async fn run_message_middlewares(
         }
     }
 
-    // Whitelist enforcement if enabled
-    if !state.config.disable_whitelist {
-        let is_creator = message
-            .from
-            .as_ref()
-            .is_some_and(|u| state.config.creator_ids.contains(&u.id));
-        if !is_creator {
-            let wl = state.get_whitelist(false).await;
-            if state.is_whitelist_loaded().await && !wl.contains_key(&message.chat.id) {
-                debug!("Chat {} not in whitelist", message.chat.id);
-                return false;
-            }
-        }
-    }
-
-    // Check AIDS disease block on commands (except medical commands)
+    // Check maintenance + AIDS disease block + chat lock on commands
     if is_cmd {
+        if !is_creator && crate::utils::check_maintenance(&state.db, &state.cache).await {
+            let _ = bot
+                .send_html(message.chat.id, "🛠 Бот на техническом обслуживании.")
+                .await;
+            return false;
+        }
         if let Some(user) = &message.from {
             let lower = text.trim().to_lowercase();
             let exempt = lower.starts_with("/зппп")
@@ -233,14 +306,14 @@ pub async fn run_message_middlewares(
                 || lower.starts_with("/cure")
                 || lower.starts_with("/start")
                 || lower.starts_with("/help");
-            if !exempt && user.id != state.config.creator_id {
-                let name = escape_html(&user.full_name());
+            if !exempt && !state.config.creator_ids.contains(&user.id) {
+                let raw_name = user.full_name();
                 if let Ok(u_data) = state
                     .user_mgr
                     .get_user_data(
                         message.chat.id,
                         user.id,
-                        Some(&name),
+                        Some(&raw_name),
                         user.username.as_deref(),
                     )
                     .await
@@ -356,25 +429,73 @@ pub async fn run_callback_middlewares(
         return false;
     }
 
+    let is_creator = state.config.creator_ids.contains(&cb.from.id);
+    if !is_creator && crate::utils::check_maintenance(&state.db, &state.cache).await {
+        let _ = bot
+            .answer_callback_query(&cb.id, Some("🛠 Бот на техническом обслуживании."), true)
+            .await;
+        return false;
+    }
+
     if let Some(msg) = &cb.message {
-        if msg.chat.is_private() {
+        let eff_cid = if msg.chat.is_private() {
             state.user_mgr.load_user_primary_chat(cb.from.id).await;
-        } else if msg.chat.id < 0 {
-            state.user_mgr.record_user_chat_activity(
-                cb.from.id,
-                msg.chat.id,
-                msg.chat.title.as_deref(),
-            );
-            if crate::lock_system::get_locked_chats(state).await.contains(&msg.chat.id) {
-                if let Ok(bm) = bot.get_chat_member(msg.chat.id, bot.bot_id()).await {
+            state.user_mgr.resolve_chat_id(msg.chat.id, cb.from.id)
+        } else {
+            msg.chat.id
+        };
+        if eff_cid < 0 {
+            if !is_creator && state.get_banned_chats(false).await.contains(&eff_cid) {
+                let _ = bot
+                    .answer_callback_query(&cb.id, Some("⛔️ Чат заблокирован."), true)
+                    .await;
+                return false;
+            }
+            if !msg.chat.is_private() {
+                state.user_mgr.record_user_chat_activity(
+                    cb.from.id,
+                    msg.chat.id,
+                    msg.chat.title.as_deref(),
+                );
+            }
+            if crate::lock_system::get_locked_chats(state).await.contains(&eff_cid) {
+                if let Ok(bm) = bot.get_chat_member(eff_cid, bot.bot_id()).await {
                     if matches!(bm.status.as_str(), "administrator" | "creator") {
-                        crate::lock_system::remove_lock(state, msg.chat.id).await;
+                        crate::lock_system::remove_lock(state, eff_cid).await;
                     } else {
                         let _ = bot
                             .answer_callback_query(&cb.id, Some("⚠️ Требуются права администратора!"), true)
                             .await;
                         return false;
                     }
+                }
+            }
+        }
+        let exempt_cb = data.starts_with("heal_") || data.starts_with("cure_") || data.starts_with("db_");
+        if !is_creator && !exempt_cb {
+            if let Ok(u_data) = state
+                .user_mgr
+                .get_user_data(eff_cid, cb.from.id, None, None)
+                .await
+            {
+                let sick = get_active_diseases(
+                    &state.db,
+                    &state.cache,
+                    &state.user_mgr,
+                    eff_cid,
+                    cb.from.id,
+                    Some(&u_data),
+                )
+                .await;
+                if sick.iter().any(|d| d == "aids") {
+                    let _ = bot
+                        .answer_callback_query(
+                            &cb.id,
+                            Some("🦠 СПИД: Все действия заблокированы! Вылечитесь через /heal."),
+                            true,
+                        )
+                        .await;
+                    return false;
                 }
             }
         }

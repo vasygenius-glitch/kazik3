@@ -21,11 +21,11 @@ pub fn calculate_jackpot_tickets(players: &[JackpotPlayer]) -> (Vec<(JackpotPlay
         let weight = ((p.bet as f64) * (1.0 + (p.luck_bonus as f64 / 100.0))) as i64;
         let w = weight.max(1);
         let start_t = cur;
-        let end_t = cur + w - 1;
+        let end_t = cur.saturating_add(w - 1);
         ranges.push((p.clone(), start_t, end_t));
-        cur = end_t + 1;
+        cur = end_t.saturating_add(1);
     }
-    (ranges, cur - 1)
+    (ranges, cur.saturating_sub(1))
 }
 
 pub fn pick_jackpot_winner<'a>(
@@ -122,7 +122,10 @@ fn render_jackpot_lobby_text(lobby: &JackpotLobby) -> String {
 async fn safe_refund_jackpot(state: &AppState, chat_id: i64) -> bool {
     let lock = chat_lock(state, chat_id);
     let _guard = lock.lock().await;
-    let Some((_, lobby)) = state.active_jackpots.remove(&chat_id) else {
+    let Some((_, lobby)) = state
+        .active_jackpots
+        .remove_if(&chat_id, |_, l| l.state == "lobby")
+    else {
         return false;
     };
     for p in lobby.players {
@@ -384,15 +387,24 @@ async fn handle_jackpot_deposit(
     let lock = chat_lock(state, chat_id);
     let _guard = lock.lock().await;
 
-    let Some(mut lobby_ref) = state.active_jackpots.get_mut(&chat_id) else {
+    let current_pot: Option<i64> = state.active_jackpots.get(&chat_id).and_then(|lobby_ref| {
+        if lobby_ref.state != "lobby" {
+            None
+        } else {
+            Some(lobby_ref.players.iter().fold(0_i64, |acc, p| acc.saturating_add(p.bet)))
+        }
+    });
+    let Some(pot_before) = current_pot else {
+        drop(_guard);
         let _ = bot
             .answer_callback_query(&cb.id, Some("Игра уже завершена или не активна."), true)
             .await;
         return;
     };
-    if lobby_ref.state != "lobby" {
+    if pot_before.checked_add(amount).is_none() {
+        drop(_guard);
         let _ = bot
-            .answer_callback_query(&cb.id, Some("Игра уже завершена или не активна."), true)
+            .answer_callback_query(&cb.id, Some("❌ Банк игры достиг максимального лимита."), true)
             .await;
         return;
     }
@@ -409,6 +421,7 @@ async fn handle_jackpot_deposit(
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
     {
+        drop(_guard);
         let _ = bot
             .answer_callback_query(&cb.id, Some("🚫 Вы заблокированы."), true)
             .await;
@@ -416,6 +429,7 @@ async fn handle_jackpot_deposit(
     }
     let bal = data.get("balance").and_then(|v| v.as_i64()).unwrap_or(0);
     if bal < amount {
+        drop(_guard);
         let _ = bot
             .answer_callback_query(
                 &cb.id,
@@ -432,32 +446,37 @@ async fn handle_jackpot_deposit(
     if !matches!(
         state
             .user_mgr
-            .update_user_balance(chat_id, user_id, -amount, None)
+            .update_user_balance(chat_id, user_id, -amount, Some(0))
             .await,
         Ok(Some(_))
     ) {
         return;
     }
 
-    let luck_bonus = get_prestige_perks(&data).luck_bonus;
-    if let Some(existing) = lobby_ref.players.iter_mut().find(|p| p.id == user_id) {
-        existing.bet += amount;
-        existing.luck_bonus = luck_bonus;
-        existing.name = full_name;
-    } else {
-        lobby_ref.players.push(JackpotPlayer {
-            id: user_id,
-            name: full_name,
-            bet: amount,
-            luck_bonus,
-        });
-    }
-
-    let now = now_secs();
-    lobby_ref.expires = (now + 120.0).min(lobby_ref.expires.max(now + 30.0));
-    let text = render_jackpot_lobby_text(&lobby_ref);
-    let kb = build_jackpot_kb(chat_id, lobby_ref.min_bet);
-    drop(lobby_ref);
+    let (text, kb) = {
+        let Some(mut lobby_ref) = state.active_jackpots.get_mut(&chat_id) else {
+            return;
+        };
+        let luck_bonus = get_prestige_perks(&data).luck_bonus;
+        if let Some(existing) = lobby_ref.players.iter_mut().find(|p| p.id == user_id) {
+            existing.bet = existing.bet.saturating_add(amount);
+            existing.luck_bonus = luck_bonus;
+            existing.name = full_name;
+        } else {
+            lobby_ref.players.push(JackpotPlayer {
+                id: user_id,
+                name: full_name,
+                bet: amount,
+                luck_bonus,
+            });
+        }
+        let now = now_secs();
+        lobby_ref.expires = (now + 120.0).min(lobby_ref.expires.max(now + 30.0));
+        (
+            render_jackpot_lobby_text(&lobby_ref),
+            build_jackpot_kb(chat_id, lobby_ref.min_bet),
+        )
+    };
     drop(_guard);
 
     let _ = bot
@@ -608,6 +627,13 @@ pub async fn cb_jp_new(state: &Arc<AppState>, bot: &BotClient, cb: &CallbackQuer
     let chat_id = msg.chat.id;
     let user_id = cb.from.id;
     let msg_id = msg.message_id;
+
+    if let Ok(u) = state.user_mgr.get_user_data(chat_id, user_id, None, None).await {
+        if u.get("is_banned").and_then(|v| v.as_bool()).unwrap_or(false) {
+            let _ = bot.answer_callback_query(&cb.id, Some("🚫 Вы заблокированы."), true).await;
+            return;
+        }
+    }
 
     let lock = chat_lock(state, chat_id);
     let _guard = lock.lock().await;

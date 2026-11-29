@@ -27,14 +27,14 @@ impl V2Links {
 
     pub async fn init(&self, bot: &BotClient) {
         if let Ok(me) = bot.get_me().await {
-            let mut g = self.state.write().unwrap();
+            let mut g = self.state.write().unwrap_or_else(|e| e.into_inner());
             g.username = me.username.unwrap_or_default();
             g.main_app = me.has_main_web_app.unwrap_or(false);
         }
     }
 
     pub fn is_main_app(&self) -> bool {
-        self.state.read().unwrap().main_app
+        self.state.read().unwrap_or_else(|e| e.into_inner()).main_app
     }
 
     pub fn webapp_url(&self, cfg: &Config) -> String {
@@ -69,7 +69,7 @@ impl V2Links {
     }
 
     pub fn direct_link(&self, cfg: &Config, chat_id: i64) -> Option<String> {
-        let g = self.state.read().unwrap();
+        let g = self.state.read().unwrap_or_else(|e| e.into_inner());
         if g.username.is_empty() {
             return None;
         }
@@ -90,7 +90,7 @@ impl V2Links {
     }
 
     pub fn dm_link(&self, cfg: &Config, chat_id: i64) -> Option<String> {
-        let g = self.state.read().unwrap();
+        let g = self.state.read().unwrap_or_else(|e| e.into_inner());
         if g.username.is_empty() {
             return None;
         }

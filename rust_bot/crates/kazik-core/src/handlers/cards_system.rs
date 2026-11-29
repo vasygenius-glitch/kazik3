@@ -1828,7 +1828,12 @@ pub async fn handle_cards_callback(state: &AppState, bot: &BotClient, cb: &Callb
                 .await;
             return;
         }
-        state.active_card_duels.remove(duel_id);
+        let Some((_, duel)) = state.active_card_duels.remove(duel_id) else {
+            let _ = bot
+                .answer_callback_query(&cb.id, Some("⌛️ Дуэль уже обработана."), true)
+                .await;
+            return;
+        };
         if action == "dec" {
             let _ = bot
                 .edit_message_text(EditMessageTextParams::new(
@@ -2257,8 +2262,14 @@ pub async fn handle_cards_callback(state: &AppState, bot: &BotClient, cb: &Callb
         let Ok(mut data) = state.user_mgr.get_user_data_locked(eff_cid, user_id, None, None).await else {
             return;
         };
+        if data.get("is_banned").and_then(|v| v.as_bool()).unwrap_or(false) {
+            drop(guard);
+            let _ = bot.answer_callback_query(&cb.id, Some("Вы забанены."), true).await;
+            return;
+        }
         let shards = data.get("card_shards").and_then(|v| v.as_i64()).unwrap_or(0);
         if shards < cost {
+            drop(guard);
             let _ = bot
                 .answer_callback_query(
                     &cb.id,
@@ -2284,6 +2295,7 @@ pub async fn handle_cards_callback(state: &AppState, bot: &BotClient, cb: &Callb
             })
             .unwrap_or_default();
         if missing.is_empty() {
+            drop(guard);
             let _ = bot
                 .answer_callback_query(&cb.id, Some("Вы уже собрали все карты этой редкости!"), true)
                 .await;
@@ -2351,6 +2363,11 @@ pub async fn handle_cards_callback(state: &AppState, bot: &BotClient, cb: &Callb
         let Ok(mut data) = state.user_mgr.get_user_data_locked(eff_cid, oid, None, None).await else {
             return;
         };
+        if data.get("is_banned").and_then(|v| v.as_bool()).unwrap_or(false) {
+            drop(guard);
+            let _ = bot.answer_callback_query(&cb.id, Some("Вы забанены."), true).await;
+            return;
+        }
         let mut mc = data
             .get("meme_cards")
             .and_then(|v| v.as_object())
@@ -2358,6 +2375,7 @@ pub async fn handle_cards_callback(state: &AppState, bot: &BotClient, cb: &Callb
             .unwrap_or_default();
         let count = mc.get(card_key).and_then(|v| v.as_i64()).unwrap_or(0);
         if count < 2 {
+            drop(guard);
             let _ = bot
                 .answer_callback_query(&cb.id, Some("Нужен хотя бы 1 дубликат (2+ шт. карты) для закалки!"), true)
                 .await;
@@ -2365,6 +2383,7 @@ pub async fn handle_cards_callback(state: &AppState, bot: &BotClient, cb: &Callb
         }
         let lvl = get_card_level(&data, card_key);
         if lvl >= MAX_CARD_LEVEL {
+            drop(guard);
             let _ = bot
                 .answer_callback_query(&cb.id, Some("Карта уже максимального уровня!"), true)
                 .await;
@@ -2373,6 +2392,7 @@ pub async fn handle_cards_callback(state: &AppState, bot: &BotClient, cb: &Callb
         let cost = get_temper_cost(card.rarity, lvl);
         let shards = data.get("card_shards").and_then(|v| v.as_i64()).unwrap_or(0);
         if shards < cost {
+            drop(guard);
             let _ = bot
                 .answer_callback_query(
                     &cb.id,
@@ -2528,6 +2548,7 @@ pub async fn handle_cards_callback(state: &AppState, bot: &BotClient, cb: &Callb
             .map(|a| a.iter().filter_map(|x| x.as_str().map(ToString::to_string)).collect())
             .unwrap_or_default();
         if claimed.iter().any(|x| x == set_id) {
+            drop(guard);
             let _ = bot
                 .answer_callback_query(&cb.id, Some("Награда за этот сет уже получена!"), true)
                 .await;
@@ -2541,6 +2562,7 @@ pub async fn handle_cards_callback(state: &AppState, bot: &BotClient, cb: &Callb
                 > 0
         });
         if !ok_all {
+            drop(guard);
             let _ = bot
                 .answer_callback_query(&cb.id, Some("Сначала соберите все карты этого сета!"), true)
                 .await;

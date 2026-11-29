@@ -72,7 +72,7 @@ pub fn is_shabby_bank(bank_data: Option<&Value>, banker_id: Option<i64>) -> bool
                 .as_i64()
                 .or_else(|| item.as_str().and_then(|s| s.parse::<i64>().ok()));
             if let Some(id) = cid {
-                if SHABBY_BANKER_IDS.contains(&id) || banker_id == Some(id) {
+                if SHABBY_BANKER_IDS.contains(&id) {
                     return true;
                 }
             }
@@ -426,16 +426,23 @@ pub async fn collect_depositor_maintenance(
         let Ok(uid) = doc_id.parse::<i64>() else {
             continue;
         };
-        let fee = ((dep as f64) * 0.002) as i64;
-        let fee = fee.clamp(1, 3000);
-        let new_dep = (dep - fee).max(0);
-        if user_mgr
-            .update_user_field(chat_id, uid, "bank_deposit", json!(new_dep))
-            .await
-            .is_ok()
-        {
-            total_collected += fee;
+        let lock = user_mgr.get_user_lock(chat_id, uid);
+        let _u_guard = lock.lock().await;
+        let Ok(mut u_data) = user_mgr.get_user_data_locked(chat_id, uid, None, None).await else {
+            continue;
+        };
+        let cur_dep = u_data.get("bank_deposit").and_then(|v| v.as_i64()).unwrap_or(0);
+        if cur_dep < 1_000 {
+            continue;
         }
+        let fee = (((cur_dep as f64) * 0.002) as i64).clamp(1, 3000);
+        let new_dep = (cur_dep - fee).max(0);
+        u_data["bank_deposit"] = json!(new_dep);
+        user_mgr.set_in_cache(chat_id, uid, u_data).await;
+        user_mgr.mark_dirty(chat_id, uid);
+        drop(_u_guard);
+        let _ = user_mgr.flush_user_cache_immediately(chat_id, uid).await;
+        total_collected += fee;
     }
     total_collected
 }

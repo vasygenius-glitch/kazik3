@@ -59,7 +59,14 @@ pub async fn cmd_buypet(state: &AppState, bot: &BotClient, message: &Message, ra
         return;
     };
 
+    if data.get("is_banned").and_then(|v| v.as_bool()).unwrap_or(false) {
+        drop(_guard);
+        let _ = bot.send_html(chat_id, "🚫 Вы заблокированы.").await;
+        return;
+    }
+
     if data.get("pet").is_some_and(|p| p.is_object() && p.get("id").is_some()) {
+        drop(_guard);
         let _ = bot
             .send_html(
                 chat_id,
@@ -71,6 +78,7 @@ pub async fn cmd_buypet(state: &AppState, bot: &BotClient, message: &Message, ra
 
     let balance = data.get("balance").and_then(|v| v.as_i64()).unwrap_or(0);
     if balance < pet_spec.price {
+        drop(_guard);
         let _ = bot
             .send_html(
                 chat_id,

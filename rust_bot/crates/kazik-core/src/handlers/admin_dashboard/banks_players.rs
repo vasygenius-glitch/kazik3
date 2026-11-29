@@ -1069,9 +1069,17 @@ pub async fn try_handle_callback(
     }
     if data.starts_with("db_pcard_all_") {
         if let (Some(cid), Some(tid)) = (cb_i64(&parts, 3), cb_i64(&parts, 4)) {
+            let existing = state
+                .user_mgr
+                .get_user_data(cid, tid, None, None)
+                .await
+                .ok()
+                .and_then(|d| d.get("meme_cards").and_then(|v| v.as_object()).cloned())
+                .unwrap_or_default();
             let mut m = Map::new();
             for k in &catalog().sorted_keys {
-                m.insert(k.clone(), json!(1));
+                let prev = existing.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
+                m.insert(k.clone(), json!(prev.max(1)));
             }
             let _ = state.user_mgr.update_user_field(cid, tid, "meme_cards", Value::Object(m)).await;
             let _ = state.user_mgr.flush_user_cache_immediately(cid, tid).await;
@@ -1456,6 +1464,20 @@ pub async fn try_handle_fsm(
                 let bname = bdata.get("name").and_then(|v| v.as_str()).map(str::to_string);
                 let _ = state.db.set_doc(&format!("chats/{cid}/banks/{new_uid}"), bdata, false).await;
                 let _ = state.db.delete_doc(&format!("chats/{cid}/banks/{old_bid}")).await;
+                // Migrate all depositors referencing old_bid to new_uid
+                let old_bid_s = old_bid.to_string();
+                for (duid_s, ud) in state.db.list_collection(&format!("chats/{cid}/users")).await.unwrap_or_default() {
+                    let bn = ud.get("bank_name").and_then(|v| {
+                        v.as_i64()
+                            .map(|n| n.to_string())
+                            .or_else(|| v.as_str().map(str::to_string))
+                    });
+                    if bn.as_deref() == Some(old_bid_s.as_str()) {
+                        if let Ok(duid) = duid_s.parse::<i64>() {
+                            let _ = state.user_mgr.update_user_field(cid, duid, "bank_name", json!(new_uid)).await;
+                        }
+                    }
+                }
                 let _ = state.user_mgr.update_user_field(cid, new_uid, "is_banker", json!(true)).await;
                 let _ = state.user_mgr.update_user_field(cid, old_bid, "is_banker", json!(false)).await;
                 invalidate_bank_cache(state, cid, Some(old_bid), bname.as_deref());

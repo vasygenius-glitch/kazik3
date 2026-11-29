@@ -276,26 +276,22 @@ pub async fn cmd_duel(state: &Arc<AppState>, bot: &BotClient, message: &Message,
             let sent_id = sent.message_id;
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(timeout_secs)).await;
-                let maybe = st_t
-                    .active_dice_duels
-                    .get(&(chat_id, challenger_id))
-                    .map(|s| s.clone());
-                if let Some(s) = maybe {
-                    if s.state == "pending" && s.message_id == Some(sent_id) {
-                        refund_session(&st_t, &s, "Duel Timeout Refund").await;
-                        let msg_txt = format!(
-                            "⏰ <b>Время вызова истекло!</b>\n\n\
-                             {} проигнорировал вызов.\n\
-                             Ставка <b>{}</b> монет возвращена {}.",
-                            mention(s.target_id, &s.target_name),
-                            format_spaces(s.bet),
-                            mention(s.challenger_id, &s.challenger_name)
-                        );
-                        let _ = st_t
-                            .bot
-                            .edit_message_text(EditMessageTextParams::new(chat_id, sent_id, msg_txt))
-                            .await;
-                    }
+                if let Some((_, s)) = st_t.active_dice_duels.remove_if(&(chat_id, challenger_id), |_, cur| {
+                    cur.state == "pending" && cur.message_id == Some(sent_id)
+                }) {
+                    refund_session(&st_t, &s, "Duel Timeout Refund").await;
+                    let msg_txt = format!(
+                        "⏰ <b>Время вызова истекло!</b>\n\n\
+                         {} проигнорировал вызов.\n\
+                         Ставка <b>{}</b> монет возвращена {}.",
+                        mention(s.target_id, &s.target_name),
+                        format_spaces(s.bet),
+                        mention(s.challenger_id, &s.challenger_name)
+                    );
+                    let _ = st_t
+                        .bot
+                        .edit_message_text(EditMessageTextParams::new(chat_id, sent_id, msg_txt))
+                        .await;
                 }
             });
         }
@@ -354,7 +350,12 @@ pub async fn cb_duel_accept(state: &Arc<AppState>, bot: &BotClient, cb: &Callbac
     }
 
     if now_secs() - session_snap.created_at > state.config.duel_timeout_seconds as f64 {
-        refund_session(state, &session_snap, "Duel Expired Refund").await;
+        if let Some((_, s)) = state
+            .active_dice_duels
+            .remove_if(&key, |_, cur| cur.state == "pending")
+        {
+            refund_session(state, &s, "Duel Expired Refund").await;
+        }
         let _ = bot
             .answer_callback_query(&cb.id, Some("⏰ Время вызова истекло."), true)
             .await;
@@ -373,6 +374,12 @@ pub async fn cb_duel_accept(state: &Arc<AppState>, bot: &BotClient, cb: &Callbac
     else {
         return;
     };
+    if t_data.get("is_banned").and_then(|v| v.as_bool()).unwrap_or(false) {
+        let _ = bot
+            .answer_callback_query(&cb.id, Some("🚫 Вы заблокированы."), true)
+            .await;
+        return;
+    }
     let t_bal = t_data.get("balance").and_then(|v| v.as_i64()).unwrap_or(0);
     if t_bal < session_snap.bet {
         let _ = bot
@@ -480,7 +487,16 @@ pub async fn cb_duel_decline(state: &AppState, bot: &BotClient, cb: &CallbackQue
         return;
     }
 
-    refund_session(state, &session_snap, "Duel Decline Refund").await;
+    let Some((_, removed)) = state
+        .active_dice_duels
+        .remove_if(&key, |_, cur| cur.state == "pending")
+    else {
+        let _ = bot
+            .answer_callback_query(&cb.id, Some("Дуэль уже завершена."), true)
+            .await;
+        return;
+    };
+    refund_session(state, &removed, "Duel Decline Refund").await;
     let text = format!(
         "🏳️ {} отклонил дуэль.\n\nСтавка <b>{}</b> монет возвращена {}.",
         mention(cb.from.id, &cb.from.full_name()),

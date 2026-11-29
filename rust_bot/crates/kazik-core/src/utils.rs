@@ -82,7 +82,7 @@ pub fn format_time_left(seconds: i64) -> String {
 /// Formats an integer with spaces every 3 digits (`1_000_000` -> `1 000 000`).
 pub fn format_spaces(n: i64) -> String {
     let neg = n < 0;
-    let s = n.abs().to_string();
+    let s = n.unsigned_abs().to_string();
     let mut out = String::with_capacity(s.len() + s.len() / 3 + 1);
     for (i, ch) in s.chars().rev().enumerate() {
         if i > 0 && i % 3 == 0 {

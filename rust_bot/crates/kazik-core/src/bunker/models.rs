@@ -350,6 +350,7 @@ impl BunkerGame {
 pub struct BunkerManager {
     pub games: DashMap<String, Arc<Mutex<BunkerGame>>>,
     pub timers: DashMap<String, AbortHandle>,
+    pub create_locks: DashMap<i64, Arc<Mutex<()>>>,
 }
 
 impl BunkerManager {
@@ -357,6 +358,7 @@ impl BunkerManager {
         Self {
             games: DashMap::new(),
             timers: DashMap::new(),
+            create_locks: DashMap::new(),
         }
     }
 }

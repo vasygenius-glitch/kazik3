@@ -141,7 +141,8 @@ pub async fn cmd_welcome_set(state: &AppState, bot: &BotClient, message: &Messag
         return;
     }
 
-    let store_val = if val.eq_ignore_ascii_case("удалить") {
+    let is_delete = val.to_lowercase() == "удалить";
+    let store_val = if is_delete {
         Value::Null
     } else {
         json!(val)
@@ -155,7 +156,7 @@ pub async fn cmd_welcome_set(state: &AppState, bot: &BotClient, message: &Messag
         )
         .await;
     state.cache.delete(&format!("chat_cfg:{chat_id}"));
-    if val.eq_ignore_ascii_case("удалить") {
+    if is_delete {
         let _ = bot.send_html(chat_id, "✅ Приветствие удалено.").await;
     } else {
         let _ = bot.send_html(chat_id, "✅ Текст приветствия обновлён!").await;
@@ -211,11 +212,16 @@ pub async fn cmd_note_set(state: &AppState, bot: &BotClient, message: &Message, 
     let mut parts = raw_args.trim().splitn(2, char::is_whitespace);
     let note_name = parts.next().unwrap_or("").trim().to_lowercase();
     let note_text = parts.next().unwrap_or("").trim();
-    if note_name.is_empty() || note_text.is_empty() {
+    let invalid_name = note_name.is_empty()
+        || note_name.chars().count() > 32
+        || note_name == "."
+        || note_name == ".."
+        || note_name.contains(['/', '\\', '?', '#', '%', '\0']);
+    if invalid_name || note_text.is_empty() {
         let _ = bot
             .send_html(
                 chat_id,
-                "Использование: <code>!заметка [имя] [текст]</code>\nВызов заметки: <code>?[имя]</code>",
+                "Использование: <code>!заметка [имя без /..] [текст]</code>\nВызов заметки: <code>?[имя]</code>",
             )
             .await;
         return;
@@ -229,13 +235,21 @@ pub async fn cmd_note_set(state: &AppState, bot: &BotClient, message: &Message, 
         )
         .await;
     let _ = bot
-        .send_html(chat_id, format!("📝 Заметка <code>?{note_name}</code> сохранена!"))
+        .send_html(
+            chat_id,
+            format!("📝 Заметка <code>?{}</code> сохранена!", escape_html(&note_name)),
+        )
         .await;
 }
 
 pub async fn cmd_note_get(state: &AppState, bot: &BotClient, message: &Message, note_name: &str) {
     let clean = note_name.trim().trim_start_matches('?').to_lowercase();
-    if clean.is_empty() || clean.contains('/') {
+    if clean.is_empty()
+        || clean.chars().count() > 32
+        || clean == "."
+        || clean == ".."
+        || clean.contains(['/', '\\', '?', '#', '%', '\0'])
+    {
         return;
     }
     if let Ok(Some(doc)) = state

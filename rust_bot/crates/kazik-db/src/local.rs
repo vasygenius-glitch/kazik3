@@ -75,17 +75,29 @@ impl LocalJsonDb {
     }
 
     fn split_doc_path(path: &str) -> Result<Vec<&str>> {
+        if path.contains(['?', '#', '\\', '\0']) {
+            anyhow::bail!("Invalid characters in document path: {path}");
+        }
         let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-        if segs.is_empty() || segs.len() % 2 != 0 {
-            anyhow::bail!("Invalid document path (must have even segments): {path}");
+        if segs.is_empty()
+            || segs.len() % 2 != 0
+            || segs.iter().any(|s| *s == "." || *s == "..")
+        {
+            anyhow::bail!("Invalid document path: {path}");
         }
         Ok(segs)
     }
 
     fn split_col_path(path: &str) -> Result<Vec<&str>> {
+        if path.contains(['?', '#', '\\', '\0']) {
+            anyhow::bail!("Invalid characters in collection path: {path}");
+        }
         let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-        if segs.is_empty() || segs.len() % 2 != 1 {
-            anyhow::bail!("Invalid collection path (must have odd segments): {path}");
+        if segs.is_empty()
+            || segs.len() % 2 != 1
+            || segs.iter().any(|s| *s == "." || *s == "..")
+        {
+            anyhow::bail!("Invalid collection path: {path}");
         }
         Ok(segs)
     }
@@ -232,8 +244,12 @@ impl Database for LocalJsonDb {
         };
         let mut out = Vec::new();
         for (doc_id, node) in col {
-            if let Some(data) = node.as_object().and_then(|o| o.get("_data")) {
-                out.push((doc_id.clone(), data.clone()));
+            if let Some(obj) = node.as_object() {
+                if let Some(data) = obj.get("_data") {
+                    out.push((doc_id.clone(), data.clone()));
+                } else if obj.get("_subcollections").is_some() {
+                    out.push((doc_id.clone(), json!({})));
+                }
             }
         }
         Ok(out)

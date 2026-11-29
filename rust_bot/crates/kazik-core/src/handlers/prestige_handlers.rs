@@ -306,9 +306,18 @@ async fn process_prestige_confirm(
         return;
     };
 
+    if user_data.get("is_banned").and_then(|v| v.as_bool()).unwrap_or(false) {
+        drop(_guard);
+        let _ = bot
+            .answer_callback_query(&cb.id, Some("🚫 Вы заблокированы."), true)
+            .await;
+        return;
+    }
+
     let current_level = get_user_prestige(&user_data);
     if target_level != current_level + 1 || PRESTIGE_TIERS.iter().all(|t| t.level != target_level)
     {
+        drop(_guard);
         let _ = bot
             .answer_callback_query(&cb.id, Some("⚠️ Ваш уровень престижа уже изменился!"), true)
             .await;

@@ -258,8 +258,8 @@ pub async fn handle_creator_pm_text(
                 let _ = bot.send_html(message.chat.id, "❌ Не удалось загрузить профиль.").await;
                 return true;
             };
-            let full_name = data.get("full_name").and_then(|v| v.as_str()).unwrap_or("Неизвестно");
-            let uname = data.get("username").and_then(|v| v.as_str()).unwrap_or("нет");
+            let full_name = escape_html(data.get("full_name").and_then(|v| v.as_str()).unwrap_or("Неизвестно"));
+            let uname = escape_html(data.get("username").and_then(|v| v.as_str()).unwrap_or("нет"));
             let bal = data.get("balance").and_then(|v| v.as_i64()).unwrap_or(0);
             let dep = data.get("bank_deposit").and_then(|v| v.as_i64()).unwrap_or(0);
             let rep = data.get("reputation").and_then(|v| v.as_i64()).unwrap_or(0);

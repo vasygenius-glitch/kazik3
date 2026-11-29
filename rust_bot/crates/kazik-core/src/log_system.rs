@@ -141,10 +141,33 @@ pub async fn flush_logs_worker(state: Arc<AppState>) {
         let Some(log_chat_id) = get_log_chat_id(&state).await else {
             continue;
         };
-        let joined = entries.join("\n\n");
-        let chars: Vec<char> = joined.chars().collect();
-        for chunk in chars.chunks(3800) {
-            let chunk_str: String = chunk.iter().collect();
+        let mut chunks: Vec<String> = Vec::new();
+        let mut current = String::new();
+        for entry in entries {
+            for line in entry.split('\n') {
+                let sep_len = if current.is_empty() { 0 } else { 1 };
+                if !current.is_empty() && current.chars().count() + sep_len + line.chars().count() > 3800 {
+                    chunks.push(std::mem::take(&mut current));
+                }
+                if !current.is_empty() {
+                    current.push('\n');
+                }
+                if line.chars().count() > 3800 {
+                    let truncated: String = line.chars().take(3790).collect();
+                    current.push_str(&truncated);
+                    current.push('…');
+                } else {
+                    current.push_str(line);
+                }
+            }
+            if !current.is_empty() && current.chars().count() < 3790 {
+                current.push('\n');
+            }
+        }
+        if !current.trim().is_empty() {
+            chunks.push(current);
+        }
+        for chunk_str in chunks {
             if let Err(e) = state
                 .bot
                 .send_message(SendMessageParams::new(

@@ -62,7 +62,7 @@ pub fn cleanup_stale_games(mgr: &BunkerManager) {
 }
 
 pub fn new_game_id(mgr: &BunkerManager, chat_id: i64) -> String {
-    let base = format!("b{}{}", chat_id.abs() % 100_000, (now_secs() as i64) % 10_000);
+    let base = format!("b{}{}", chat_id.unsigned_abs() % 100_000, (now_secs() as i64) % 10_000);
     let mut gid = base.clone();
     let mut n = 0;
     while mgr.games.contains_key(&gid) {
@@ -592,9 +592,12 @@ pub fn allowed_targets(game: &BunkerGame, voter_id: i64) -> Vec<i64> {
         .filter(|p| p.user_id != voter_id && !p.shielded)
         .map(|p| p.user_id)
         .collect();
-    if game.phase == Phase::Tiebreak && !game.tie_candidates.is_empty() {
-        let allow: HashSet<i64> = game.tie_candidates.iter().copied().collect();
-        return targets.into_iter().filter(|t| allow.contains(t)).collect();
+    if game.phase == Phase::Tiebreak {
+        if !game.tie_candidates.is_empty() {
+            let allow: HashSet<i64> = game.tie_candidates.iter().copied().collect();
+            return targets.into_iter().filter(|t| allow.contains(t)).collect();
+        }
+        return targets;
     }
     targets.push(0);
     targets

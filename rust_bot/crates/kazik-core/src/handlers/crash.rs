@@ -47,7 +47,7 @@ pub fn format_amount(amount: i64) -> String {
     } else if a >= 1_000.0 {
         format!("{sign}{:.1}K", a / 1_000.0)
     } else {
-        format!("{sign}{}", amount.abs())
+        format!("{sign}{}", amount.unsigned_abs())
     }
 }
 
@@ -1271,7 +1271,7 @@ pub async fn cmd_crash(state: &AppState, bot: &BotClient, message: &Message, arg
     }
 
     let bal = data.get("balance").and_then(|v| v.as_i64()).unwrap_or(0);
-    if bal - bet < CREDIT_LIMIT {
+    if (bal as i128) - (bet as i128) < (CREDIT_LIMIT as i128) {
         let _ = bot
             .send_html(
                 chat_id,
@@ -1316,7 +1316,7 @@ pub async fn cb_crash_preset(state: &AppState, bot: &BotClient, cb: &CallbackQue
         return;
     };
     let bal = data.get("balance").and_then(|v| v.as_i64()).unwrap_or(0);
-    if bal - bet < CREDIT_LIMIT {
+    if (bal as i128) - (bet as i128) < (CREDIT_LIMIT as i128) {
         let _ = bot
             .answer_callback_query(&cb.id, Some("Кредитный лимит исчерпан!"), true)
             .await;
@@ -1617,6 +1617,20 @@ pub async fn cb_crash_confirm(state: &Arc<AppState>, bot: &BotClient, cb: &Callb
         let _ = bot.answer_callback_query(&cb.id, None, false).await;
         return;
     };
+    if let Some(owner_id) = parts.get(4).and_then(|s| s.parse::<i64>().ok()) {
+        if cb.from.id != owner_id {
+            let _ = bot
+                .answer_callback_query(&cb.id, Some("⛔ Это не ваша ставка!"), true)
+                .await;
+            return;
+        }
+    }
+    if !(MIN_BET..=MAX_BET).contains(&bet) {
+        let _ = bot
+            .answer_callback_query(&cb.id, Some("❌ Некорректная ставка."), true)
+            .await;
+        return;
+    }
     let chat_id = msg.chat.id;
     let user_id = cb.from.id;
     let msg_id = msg.message_id;
@@ -1629,6 +1643,32 @@ pub async fn cb_crash_confirm(state: &Arc<AppState>, bot: &BotClient, cb: &Callb
     }
 
     let full_name = escape_html(&cb.from.full_name());
+    let Ok(udata) = state
+        .user_mgr
+        .get_user_data(chat_id, user_id, Some(&full_name), cb.from.username.as_deref())
+        .await
+    else {
+        state.confirm_locks.release(chat_id, msg_id);
+        return;
+    };
+    if udata.get("is_banned").and_then(|v| v.as_bool()).unwrap_or(false) {
+        state.confirm_locks.release(chat_id, msg_id);
+        let _ = bot
+            .answer_callback_query(&cb.id, Some("🚫 Вы заблокированы."), true)
+            .await;
+        return;
+    }
+    let active =
+        get_active_diseases(&state.db, &state.cache, &state.user_mgr, chat_id, user_id, Some(&udata))
+            .await;
+    if active.iter().any(|d| d == "gonorrhea") {
+        state.confirm_locks.release(chat_id, msg_id);
+        let _ = bot
+            .answer_callback_query(&cb.id, Some("🦠 Пилоты отказываются сажать вас! Лечитесь."), true)
+            .await;
+        return;
+    }
+
     if !matches!(
         state
             .user_mgr
@@ -1715,6 +1755,10 @@ pub async fn cb_crash_confirm(state: &Arc<AppState>, bot: &BotClient, cb: &Callb
         tokio::spawn(async move {
             run_crash_loop(st_clone, gid_clone, chat_id, fly_mid).await;
         });
+    } else {
+        state.crash_store.active_games.remove(&game_id);
+        state.crash_store.active_user_game.remove(&(chat_id, user_id));
+        let _ = state.user_mgr.update_user_balance(chat_id, user_id, bet, None).await;
     }
 
     state.confirm_locks.release(chat_id, msg_id);
@@ -2129,26 +2173,32 @@ pub async fn cb_crash_cashout(state: &AppState, bot: &BotClient, cb: &CallbackQu
     let Some(msg) = &cb.message else { return };
     let data = cb.data.as_deref().unwrap_or("");
     let gid = data.strip_prefix("crash_cashout_").unwrap_or("");
-    let Some(owner) = state
+    let Some((owner_id, ended, cur_mult)) = state
         .crash_store
         .active_games
         .get(gid)
-        .map(|s| (s.user_id, s.cashed_out || s.finished))
+        .map(|s| (s.user_id, s.cashed_out || s.finished, s.current_multiplier))
     else {
         let _ = bot
             .answer_callback_query(&cb.id, Some("Игра не найдена."), true)
             .await;
         return;
     };
-    if cb.from.id != owner.0 {
+    if cb.from.id != owner_id {
         let _ = bot
             .answer_callback_query(&cb.id, Some("Это не ваш полет!"), true)
             .await;
         return;
     }
-    if owner.1 {
+    if ended {
         let _ = bot
             .answer_callback_query(&cb.id, Some("Уже завершено."), false)
+            .await;
+        return;
+    }
+    if cur_mult <= 1.0 {
+        let _ = bot
+            .answer_callback_query(&cb.id, Some("⏳ Подождите взлета (>1.00x)..."), true)
             .await;
         return;
     }
@@ -2161,16 +2211,25 @@ pub async fn cb_crash_cashout(state: &AppState, bot: &BotClient, cb: &CallbackQu
 pub async fn cb_crash_auto_off(state: &AppState, bot: &BotClient, cb: &CallbackQuery) {
     let data = cb.data.as_deref().unwrap_or("");
     let gid = data.strip_prefix("crash_auto_off_").unwrap_or("");
-    if let Some(mut s) = state.crash_store.active_games.get_mut(gid) {
-        if s.user_id == cb.from.id {
-            s.auto_cashout = None;
-            let _ = bot
-                .answer_callback_query(&cb.id, Some("Авто-cashout отключен."), false)
-                .await;
-            return;
+    let cleared = {
+        if let Some(mut s) = state.crash_store.active_games.get_mut(gid) {
+            if s.user_id == cb.from.id {
+                s.auto_cashout = None;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
         }
+    };
+    if cleared {
+        let _ = bot
+            .answer_callback_query(&cb.id, Some("Авто-cashout отключен."), false)
+            .await;
+    } else {
+        let _ = bot.answer_callback_query(&cb.id, None, false).await;
     }
-    let _ = bot.answer_callback_query(&cb.id, None, false).await;
 }
 
 async fn render_stats_card(store: &CrashStore, user_id: i64, full_name: &str) -> String {

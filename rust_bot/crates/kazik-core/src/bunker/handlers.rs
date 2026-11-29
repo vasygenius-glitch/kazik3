@@ -84,7 +84,16 @@ pub async fn cmd_bunker_create(state: &AppState, bot: &BotClient, message: &Mess
     }
 
     let chat_id = message.chat.id;
+    let create_lock = state
+        .bunker
+        .create_locks
+        .entry(chat_id)
+        .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+        .clone();
+    let _create_guard = create_lock.lock().await;
+
     if let Some(existing_arc) = engine::get_game_by_chat(&state.bunker, chat_id).await {
+        drop(_create_guard);
         let mut game = existing_arc.lock().await;
         if game.phase == Phase::Lobby {
             refresh_lobby(state, &game).await;
@@ -103,6 +112,7 @@ pub async fn cmd_bunker_create(state: &AppState, bot: &BotClient, message: &Mess
     let host_name = user.full_name();
     let gid = engine::new_game_id(&state.bunker, chat_id);
     let g_arc = engine::create_new_game(&state.bunker, gid, chat_id, user.id, host_name.clone());
+    drop(_create_guard);
     let (lobby_txt, lobby_kb) = {
         let mut game = g_arc.lock().await;
         engine::add_player(
@@ -455,31 +465,39 @@ pub async fn handle_bunker_callback(state: &Arc<AppState>, bot: &BotClient, cb: 
             }
         }
         "dossier_png" => {
-            let game = g_arc.lock().await;
-            let Some(p) = game.players.get(&user_id) else {
-                let _ = bot
-                    .answer_callback_query(&cb.id, Some("❌ Вы не в этой партии."), true)
-                    .await;
-                return;
+            let (p_name, p_seat, sc_title, sc_bunker, card_rows, sp) = {
+                let game = g_arc.lock().await;
+                let Some(p) = game.players.get(&user_id) else {
+                    drop(game);
+                    let _ = bot
+                        .answer_callback_query(&cb.id, Some("❌ Вы не в этой партии."), true)
+                        .await;
+                    return;
+                };
+                let sc_title = game.scenario.as_ref().map(|s| s.title).unwrap_or("Неизвестно");
+                let sc_bunker = game
+                    .scenario
+                    .as_ref()
+                    .map(|s| s.bunker_name)
+                    .unwrap_or("Неизвестно");
+                let card_rows: Vec<(String, String, bool)> = p
+                    .cards
+                    .iter()
+                    .map(|c| (c.category_name.to_string(), c.value.clone(), c.revealed))
+                    .collect();
+                let sp = p
+                    .special_card
+                    .as_ref()
+                    .map(|s| (s.name, s.description, s.used));
+                (p.name.clone(), p.seat, sc_title, sc_bunker, card_rows, sp)
             };
-            let sc_title = game.scenario.as_ref().map(|s| s.title).unwrap_or("Неизвестно");
-            let sc_bunker = game
-                .scenario
-                .as_ref()
-                .map(|s| s.bunker_name)
-                .unwrap_or("Неизвестно");
-            let card_rows: Vec<(String, String, bool)> = p
-                .cards
-                .iter()
-                .map(|c| (c.category_name.to_string(), c.value.clone(), c.revealed))
-                .collect();
-            let sp = p
-                .special_card
-                .as_ref()
-                .map(|s| (s.name, s.description, s.used));
-            let png = render_bunker_dossier_png(&p.name, p.seat, sc_title, sc_bunker, &card_rows, sp)
-                .unwrap_or_default();
-            drop(game);
+            let png = tokio::task::spawn_blocking(move || {
+                render_bunker_dossier_png(&p_name, p_seat, sc_title, sc_bunker, &card_rows, sp)
+            })
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_default();
             if !png.is_empty() {
                 let _ = bot
                     .send_photo(

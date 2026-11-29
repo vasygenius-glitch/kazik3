@@ -7,7 +7,6 @@ use rand::Rng;
 use serde_json::{json, Value};
 
 use crate::config::Config;
-use crate::escape::escape_html;
 
 #[derive(Debug, Clone, Copy)]
 pub struct DiseaseInfo {
@@ -207,7 +206,7 @@ pub async fn cmd_std(
     let Some(user) = &message.from else { return };
     let chat_id = message.chat.id;
     let user_id = user.id;
-    let full_name = escape_html(&user.full_name());
+    let full_name = user.full_name();
 
     let is_immune = is_top_1_hooker(db, cache, chat_id, user_id).await;
     let Ok(data) = user_mgr
@@ -295,7 +294,7 @@ pub async fn cmd_heal(
     let Some(user) = &message.from else { return };
     let chat_id = message.chat.id;
     let user_id = user.id;
-    let full_name = escape_html(&user.full_name());
+    let full_name = user.full_name();
 
     let Ok(data) = user_mgr.get_user_data(chat_id, user_id, None, None).await else {
         return;

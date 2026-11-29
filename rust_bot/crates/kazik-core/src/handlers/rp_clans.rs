@@ -119,7 +119,7 @@ pub async fn cmd_gift(state: &AppState, bot: &BotClient, message: &Message, raw_
         return;
     }
     if let Some(mut entry) = state.active_marriages.get_mut(&mid) {
-        *entry += amount;
+        *entry = entry.saturating_add(amount);
     }
     let _ = bot
         .send_html(
@@ -180,27 +180,59 @@ pub async fn cb_marry(state: &AppState, bot: &BotClient, cb: &CallbackQuery) {
         return;
     }
 
-    let _ = state
-        .user_mgr
-        .update_user_field(chat_id, proposer_id, "partner", json!(target_id))
-        .await;
-    let _ = state
-        .user_mgr
-        .update_user_field(chat_id, target_id, "partner", json!(proposer_id))
-        .await;
+    if proposer_id == target_id {
+        return;
+    }
+    let eff_cid = state.user_mgr.resolve_chat_id(chat_id, proposer_id);
+    let (id1, id2) = state.user_mgr.ordered_user_pair(eff_cid, proposer_id, target_id);
+    let l1 = state.user_mgr.get_user_lock(eff_cid, id1);
+    let l2 = state.user_mgr.get_user_lock(eff_cid, id2);
+    let _g1 = l1.lock().await;
+    let _g2 = l2.lock().await;
+    let Ok(mut p_data) = state.user_mgr.get_user_data_locked(eff_cid, proposer_id, None, None).await else {
+        return;
+    };
+    let Ok(mut t_data) = state.user_mgr.get_user_data_locked(eff_cid, target_id, None, None).await else {
+        return;
+    };
+    if p_data.get("partner").and_then(|v| v.as_i64()).is_some()
+        || t_data.get("partner").and_then(|v| v.as_i64()).is_some()
+    {
+        drop(_g2);
+        drop(_g1);
+        let _ = bot
+            .edit_message_text(EditMessageTextParams::new(
+                msg.chat.id,
+                msg.message_id,
+                "❌ Один из игроков уже состоит в браке.",
+            ))
+            .await;
+        let _ = bot.answer_callback_query(&cb.id, None, false).await;
+        return;
+    }
 
+    p_data["partner"] = json!(target_id);
+    t_data["partner"] = json!(proposer_id);
     let mut text = String::from("🎉 <b>СВАДЬБА!</b> 🎉\n\nПоздравляем новую пару! 💍");
     if gift_amount > 0 {
         let half = gift_amount / 2;
-        let _ = state.user_mgr.update_user_balance(chat_id, proposer_id, half, None).await;
-        let _ = state
-            .user_mgr
-            .update_user_balance(chat_id, target_id, gift_amount - half, None)
-            .await;
+        let rem = gift_amount - half;
+        let p_bal = p_data.get("balance").and_then(|v| v.as_i64()).unwrap_or(0);
+        let t_bal = t_data.get("balance").and_then(|v| v.as_i64()).unwrap_or(0);
+        p_data["balance"] = json!(p_bal.saturating_add(half));
+        t_data["balance"] = json!(t_bal.saturating_add(rem));
         text.push_str(&format!(
             "\n\nСвадебный банк составил <b>{gift_amount}</b> сыроежек. Деньги разделены поровну между молодоженами!"
         ));
     }
+    state.user_mgr.set_in_cache(eff_cid, proposer_id, p_data).await;
+    state.user_mgr.set_in_cache(eff_cid, target_id, t_data).await;
+    state.user_mgr.mark_dirty(eff_cid, proposer_id);
+    state.user_mgr.mark_dirty(eff_cid, target_id);
+    drop(_g2);
+    drop(_g1);
+    let _ = state.user_mgr.flush_user_cache_immediately(eff_cid, proposer_id).await;
+    let _ = state.user_mgr.flush_user_cache_immediately(eff_cid, target_id).await;
     let _ = bot
         .edit_message_text(EditMessageTextParams::new(msg.chat.id, msg.message_id, text))
         .await;
@@ -867,6 +899,12 @@ pub async fn cmd_clan(state: &AppState, bot: &BotClient, message: &Message, raw_
             return;
         }
         let new_clan = rest.to_string();
+        if new_clan.len() > 64 || new_clan.contains('/') || new_clan.contains('\\') || new_clan.contains("..") {
+            let _ = bot.send_html(chat_id, "❌ Недопустимое название клана.").await;
+            return;
+        }
+        let lock = get_clan_lock(state, chat_id, &new_clan);
+        let _cg = lock.lock().await;
         if state
             .db
             .get_doc(&clan_doc_path(chat_id, &new_clan))
@@ -875,6 +913,7 @@ pub async fn cmd_clan(state: &AppState, bot: &BotClient, message: &Message, raw_
             .flatten()
             .is_some()
         {
+            drop(_cg);
             let _ = bot.send_html(chat_id, "Клан с таким названием уже существует.").await;
             return;
         }
@@ -882,6 +921,7 @@ pub async fn cmd_clan(state: &AppState, bot: &BotClient, message: &Message, raw_
             state.user_mgr.update_user_balance(chat_id, user_id, -50_000, Some(0)).await,
             Ok(Some(_))
         ) {
+            drop(_cg);
             let _ = bot.send_html(chat_id, "Для создания клана нужно 50.000 сыроежек.").await;
             return;
         }
@@ -1231,7 +1271,8 @@ pub async fn cmd_clan(state: &AppState, bot: &BotClient, message: &Message, raw_
                 return;
             }
             if let Ok(Some(mut c_data)) = state.db.get_doc(&clan_doc_path(chat_id, &clan_name)).await {
-                let new_t = c_data.get("treasury").and_then(|v| v.as_i64()).unwrap_or(0) + amt;
+                let prev_t = c_data.get("treasury").and_then(|v| v.as_i64()).unwrap_or(0);
+                let new_t = prev_t.saturating_add(amt);
                 c_data["treasury"] = json!(new_t);
                 let _ = state.db.set_doc(&clan_doc_path(chat_id, &clan_name), c_data, true).await;
                 let _ = bot
@@ -1293,19 +1334,30 @@ pub async fn cmd_clan(state: &AppState, bot: &BotClient, message: &Message, raw_
             let tax_amt = (amt as f64 * (tax_pct as f64 / 100.0)) as i64;
             let net_amt = amt - tax_amt;
 
+            let eff_cid = state.user_mgr.resolve_chat_id(chat_id, user_id);
+            let u_lock = state.user_mgr.get_user_lock(eff_cid, user_id);
+            let _ug = u_lock.lock().await;
+            let Ok(mut u_data) = state.user_mgr.get_user_data_locked(eff_cid, user_id, None, None).await else {
+                return;
+            };
+            let cur_bal = u_data.get("balance").and_then(|v| v.as_i64()).unwrap_or(0);
+            let Some(new_bal) = cur_bal.checked_add(net_amt) else {
+                drop(_ug);
+                drop(_g);
+                let _ = bot.send_html(chat_id, "❌ Переполнение баланса.").await;
+                return;
+            };
+
             c_data["treasury"] = json!(treasury - amt);
             let _ = state.db.set_doc(&clan_doc_path(chat_id, &clan_name), c_data, true).await;
 
-            let u_lock = state.user_mgr.get_user_lock(chat_id, user_id);
-            let _ug = u_lock.lock().await;
-            if let Ok(mut u_data) = state.user_mgr.get_user_data_locked(chat_id, user_id, None, None).await {
-                u_data["balance"] = json!(u_data.get("balance").and_then(|v| v.as_i64()).unwrap_or(0) + net_amt);
-                record_unsettled_transfer(&mut u_data, net_amt);
-                state.user_mgr.set_in_cache(chat_id, user_id, u_data).await;
-                state.user_mgr.mark_dirty(chat_id, user_id);
-                drop(_ug);
-                let _ = state.user_mgr.flush_user_cache_immediately(chat_id, user_id).await;
-            }
+            u_data["balance"] = json!(new_bal);
+            record_unsettled_transfer(&mut u_data, net_amt);
+            state.user_mgr.set_in_cache(eff_cid, user_id, u_data).await;
+            state.user_mgr.mark_dirty(eff_cid, user_id);
+            drop(_ug);
+            drop(_g);
+            let _ = state.user_mgr.flush_user_cache_immediately(eff_cid, user_id).await;
             let _ = bot
                 .send_html(
                     chat_id,

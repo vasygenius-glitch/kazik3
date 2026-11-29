@@ -77,6 +77,12 @@ pub async fn cb_pm_sync(state: &AppState, bot: &BotClient, cb: &CallbackQuery) {
     let data = cb.data.as_deref().unwrap_or("");
     let user_id = cb.from.id;
     let Some(msg) = &cb.message else { return };
+    if !msg.chat.is_private() {
+        let _ = bot
+            .answer_callback_query(&cb.id, Some("❌ Доступно только в ЛС бота."), true)
+            .await;
+        return;
+    }
 
     if let Some(cid_str) = data.strip_prefix("sync_set_") {
         let Ok(target_cid) = cid_str.parse::<i64>() else {
@@ -85,6 +91,39 @@ pub async fn cb_pm_sync(state: &AppState, bot: &BotClient, cb: &CallbackQuery) {
                 .await;
             return;
         };
+        if target_cid >= 0 {
+            let _ = bot
+                .answer_callback_query(&cb.id, Some("❌ Можно привязать только групповой чат."), true)
+                .await;
+            return;
+        }
+        let mut is_member = state
+            .user_mgr
+            .get_known_chats_cached(user_id)
+            .is_some_and(|m| m.contains_key(&target_cid.to_string()));
+        if !is_member {
+            if let Ok(Some(doc)) = state.db.get_doc(&format!("user_mappings/{user_id}")).await {
+                if doc
+                    .get("known_chats")
+                    .and_then(|v| v.as_object())
+                    .is_some_and(|m| m.contains_key(&target_cid.to_string()))
+                {
+                    is_member = true;
+                }
+            }
+        }
+        if !is_member {
+            is_member = bot
+                .get_chat_member(target_cid, user_id)
+                .await
+                .is_ok_and(|m| !matches!(m.status.as_str(), "left" | "kicked"));
+        }
+        if !is_member {
+            let _ = bot
+                .answer_callback_query(&cb.id, Some("⛔ Вы не состоите в этом чате!"), true)
+                .await;
+            return;
+        }
         let _ = state
             .db
             .set_doc(

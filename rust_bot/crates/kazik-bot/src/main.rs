@@ -55,6 +55,7 @@ async fn main() -> anyhow::Result<()> {
         Arc::clone(&cache),
         Arc::clone(&runtime_status),
     ));
+    *state.bot_username.lock().await = me.username.clone();
 
     state.v2_links.init(&bot).await;
     if let Err(e) = bot.set_chat_menu_button(MenuButton::commands()).await {
@@ -346,6 +347,20 @@ async fn main() -> anyhow::Result<()> {
             .start("user_data", move || {
                 let u = Arc::clone(&um);
                 Box::pin(async move { u.flush_user_data_task().await })
+            })
+            .await;
+    }
+    {
+        let st_sweep = Arc::clone(&state);
+        supervisor
+            .start("sweep_stale_maps", move || {
+                let st = Arc::clone(&st_sweep);
+                Box::pin(async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(600)).await;
+                        st.sweep_stale_maps();
+                    }
+                })
             })
             .await;
     }

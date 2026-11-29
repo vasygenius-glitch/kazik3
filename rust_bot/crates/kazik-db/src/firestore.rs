@@ -221,6 +221,27 @@ fn doc_name_to_id(name: &str) -> String {
     name.rsplit('/').next().unwrap_or(name).to_string()
 }
 
+fn validate_fs_path(path: &str, expect_even_segments: Option<bool>) -> Result<String> {
+    let trimmed = path.trim().trim_matches('/');
+    if trimmed.is_empty() || trimmed.contains(['?', '#', '\\', '\0']) {
+        anyhow::bail!("Invalid Firestore path: {path}");
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
+        anyhow::bail!("Encoded traversal rejected in Firestore path: {path}");
+    }
+    let segs: Vec<&str> = trimmed.split('/').collect();
+    if segs.iter().any(|s| s.is_empty() || *s == "." || *s == "..") {
+        anyhow::bail!("Path traversal rejected in Firestore path: {path}");
+    }
+    if let Some(even) = expect_even_segments {
+        if (segs.len() % 2 == 0) != even {
+            anyhow::bail!("Invalid Firestore path segment parity: {path}");
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
 fn split_parent_and_col(col_path: &str) -> (String, String) {
     let trimmed = col_path.trim_matches('/');
     if let Some((parent, col)) = trimmed.rsplit_once('/') {
@@ -233,8 +254,9 @@ fn split_parent_and_col(col_path: &str) -> (String, String) {
 #[async_trait]
 impl Database for FirestoreRestDb {
     async fn get_doc(&self, path: &str) -> Result<Option<Value>> {
+        let clean = validate_fs_path(path, Some(true))?;
         let token = self.get_access_token().await?;
-        let url = format!("{}/{}", self.base_docs_url(), path.trim_matches('/'));
+        let url = format!("{}/{}", self.base_docs_url(), clean);
         let resp = self.http.get(&url).bearer_auth(&token).send().await?;
         if resp.status().as_u16() == 404 {
             return Ok(None);
@@ -243,9 +265,9 @@ impl Database for FirestoreRestDb {
             let status = resp.status();
             let txt = resp.text().await.unwrap_or_default();
             if status.as_u16() == 429 || status.is_server_error() {
-                tracing::error!("Firestore GET {path} failed ({status})");
+                tracing::error!("Firestore GET {clean} failed ({status})");
             }
-            anyhow::bail!("Firestore GET {path} failed ({status}): {txt}");
+            anyhow::bail!("Firestore GET {clean} failed ({status}): {txt}");
         }
         let body: Value = resp.json().await?;
         let fields = body
@@ -257,11 +279,15 @@ impl Database for FirestoreRestDb {
     }
 
     async fn set_doc(&self, path: &str, data: Value, merge: bool) -> Result<()> {
+        let clean = validate_fs_path(path, Some(true))?;
         let map = data
             .as_object()
             .ok_or_else(|| anyhow::anyhow!("Firestore document must be a JSON object"))?;
+        if merge && map.is_empty() {
+            return Ok(());
+        }
         let token = self.get_access_token().await?;
-        let url = format!("{}/{}", self.base_docs_url(), path.trim_matches('/'));
+        let url = format!("{}/{}", self.base_docs_url(), clean);
         let mask_params: Vec<(&str, String)> = if merge && !map.is_empty() {
             map.keys()
                 .map(|key| ("updateMask.fieldPaths", format!("`{}`", key.replace('`', "\\`"))))
@@ -278,7 +304,10 @@ impl Database for FirestoreRestDb {
         if !resp.status().is_success() {
             let status = resp.status();
             let txt = resp.text().await.unwrap_or_default();
-            anyhow::bail!("Firestore PATCH {path} failed ({status}): {txt}");
+            if status.as_u16() == 429 || status.is_server_error() {
+                tracing::error!("Firestore PATCH {clean} failed ({status})");
+            }
+            anyhow::bail!("Firestore PATCH {clean} failed ({status}): {txt}");
         }
         Ok(())
     }
@@ -288,20 +317,24 @@ impl Database for FirestoreRestDb {
     }
 
     async fn delete_doc(&self, path: &str) -> Result<()> {
+        let clean = validate_fs_path(path, Some(true))?;
         let token = self.get_access_token().await?;
-        let url = format!("{}/{}", self.base_docs_url(), path.trim_matches('/'));
+        let url = format!("{}/{}", self.base_docs_url(), clean);
         let resp = self.http.delete(&url).bearer_auth(&token).send().await?;
         if resp.status().as_u16() == 404 || resp.status().is_success() {
             return Ok(());
         }
         let status = resp.status();
         let txt = resp.text().await.unwrap_or_default();
-        anyhow::bail!("Firestore DELETE {path} failed ({status}): {txt}");
+        if status.as_u16() == 429 || status.is_server_error() {
+            tracing::error!("Firestore DELETE {clean} failed ({status})");
+        }
+        anyhow::bail!("Firestore DELETE {clean} failed ({status}): {txt}");
     }
 
     async fn list_collection(&self, col_path: &str) -> Result<Vec<(String, Value)>> {
+        let trimmed = validate_fs_path(col_path, Some(false))?;
         let token = self.get_access_token().await?;
-        let trimmed = col_path.trim_matches('/');
         let base_url = format!("{}/{}", self.base_docs_url(), trimmed);
         let mut out = Vec::new();
         let mut page_token: Option<String> = None;
@@ -326,7 +359,10 @@ impl Database for FirestoreRestDb {
             if !resp.status().is_success() {
                 let status = resp.status();
                 let txt = resp.text().await.unwrap_or_default();
-                anyhow::bail!("Firestore LIST {col_path} failed ({status}): {txt}");
+                if status.as_u16() == 429 || status.is_server_error() {
+                    tracing::error!("Firestore LIST {trimmed} failed ({status})");
+                }
+                anyhow::bail!("Firestore LIST {trimmed} failed ({status}): {txt}");
             }
             let body: Value = resp.json().await?;
             if let Some(docs) = body.get("documents").and_then(|v| v.as_array()) {
@@ -361,8 +397,9 @@ impl Database for FirestoreRestDb {
         field: &str,
         min_val: f64,
     ) -> Result<Vec<(String, Value)>> {
+        let clean_col = validate_fs_path(col_path, Some(false))?;
         let token = self.get_access_token().await?;
-        let (parent, col_id) = split_parent_and_col(col_path);
+        let (parent, col_id) = split_parent_and_col(&clean_col);
         let url = if parent.is_empty() {
             format!("{}:runQuery", self.base_docs_url())
         } else {
@@ -418,8 +455,9 @@ impl Database for FirestoreRestDb {
         field: &str,
         limit: usize,
     ) -> Result<Vec<(String, Value)>> {
+        let clean_col = validate_fs_path(col_path, Some(false))?;
         let token = self.get_access_token().await?;
-        let (parent, col_id) = split_parent_and_col(col_path);
+        let (parent, col_id) = split_parent_and_col(&clean_col);
         let url = if parent.is_empty() {
             format!("{}:runQuery", self.base_docs_url())
         } else {

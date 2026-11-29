@@ -60,17 +60,59 @@ async fn api_boot_stub(
         );
     };
     let uid = v.user.get("id").and_then(|x| x.as_i64()).unwrap_or(0);
+    if !state.v2_limiter.allow(&format!("boot:{uid}")) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "ok": false, "error": "rate_limit", "text": "Слишком много запросов. Подожди немного." })),
+        );
+    }
     let raw_c = body
         .get("c")
         .and_then(|x| x.as_str())
         .filter(|s| !s.is_empty())
         .unwrap_or(&v.start_param);
-    let chat_id = parse_chat_token(&state.config.bot_token, raw_c).unwrap_or(uid);
+    let chat_id = if !raw_c.trim().is_empty() {
+        let Some(parsed) = parse_chat_token(&state.config.bot_token, raw_c) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": "bad_chat_token", "text": "Неверная ссылка чата." })),
+            );
+        };
+        parsed
+    } else {
+        state.user_mgr.load_user_primary_chat(uid).await;
+        let resolved = state.user_mgr.resolve_chat_id(uid, uid);
+        if resolved >= 0 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": "no_chat", "text": "Открой /v2 из своего группового чата." })),
+            );
+        }
+        resolved
+    };
+    if !state.config.creator_ids.contains(&uid) && state.get_banned_chats(false).await.contains(&chat_id) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "chat_banned", "text": "Этот чат заблокирован." })),
+        );
+    }
+    if !state.v2_settings.enabled(&state.db, chat_id).await {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "v2_disabled", "text": "Казик V2 отключён в этом чате." })),
+        );
+    }
     let u_data = state
         .user_mgr
         .get_user_data(chat_id, uid, None, None)
         .await
         .unwrap_or_else(|_| json!({}));
+    if u_data.get("is_banned").and_then(|x| x.as_bool()).unwrap_or(false) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "banned", "text": "Ваш аккаунт заблокирован." })),
+        );
+    }
     let balance = u_data.get("balance").and_then(|x| x.as_i64()).unwrap_or(0);
     let name = v
         .user

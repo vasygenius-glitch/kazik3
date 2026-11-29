@@ -97,6 +97,10 @@ pub async fn cmd_deal(state: &AppState, bot: &BotClient, message: &Message, raw_
         return;
     };
     let Some(target) = &reply.from else { return };
+    if user.id == target.id {
+        let _ = bot.send_html(chat_id, "❌ Нельзя заключать сделку с самим собой.").await;
+        return;
+    }
 
     let args: Vec<&str> = raw_args.split_whitespace().collect();
     if args.len() < 2 {
@@ -192,6 +196,10 @@ pub async fn cmd_will(state: &AppState, bot: &BotClient, message: &Message) {
         return;
     };
     let Some(target) = &reply.from else { return };
+    if user.id == target.id {
+        let _ = bot.send_html(chat_id, "❌ Нельзя передать наследство самому себе.").await;
+        return;
+    }
 
     let Ok(sender_data) = state.user_mgr.get_user_data(chat_id, user.id, None, None).await else {
         return;
@@ -305,8 +313,26 @@ pub async fn cb_deal(state: &AppState, bot: &BotClient, cb: &CallbackQuery) {
                 return;
             };
 
+            if buyer_data.get("is_banned").and_then(|v| v.as_bool()).unwrap_or(false)
+                || seller_data.get("is_banned").and_then(|v| v.as_bool()).unwrap_or(false)
+            {
+                drop(_g2);
+                drop(_g1);
+                let _ = bot
+                    .edit_message_text(EditMessageTextParams::new(
+                        chat_id,
+                        msg.message_id,
+                        "❌ Сделка отклонена: один из участников заблокирован.",
+                    ))
+                    .await;
+                let _ = bot.answer_callback_query(&cb.id, None, false).await;
+                return;
+            }
+
             let b_bal = buyer_data.get("balance").and_then(|v| v.as_i64()).unwrap_or(0);
             if b_bal < price {
+                drop(_g2);
+                drop(_g1);
                 let _ = bot
                     .edit_message_text(EditMessageTextParams::new(
                         chat_id,
@@ -325,6 +351,8 @@ pub async fn cb_deal(state: &AppState, bot: &BotClient, cb: &CallbackQuery) {
                 .unwrap_or_default();
             let s_qty = s_inv.get(&item).and_then(|v| v.as_i64()).unwrap_or(0);
             if s_qty <= 0 {
+                drop(_g2);
+                drop(_g1);
                 let _ = bot
                     .edit_message_text(EditMessageTextParams::new(
                         chat_id,
@@ -336,13 +364,21 @@ pub async fn cb_deal(state: &AppState, bot: &BotClient, cb: &CallbackQuery) {
                 return;
             }
 
+            let s_bal = seller_data.get("balance").and_then(|v| v.as_i64()).unwrap_or(0);
+            let Some(new_s_bal) = s_bal.checked_add(price) else {
+                drop(_g2);
+                drop(_g1);
+                let _ = bot.answer_callback_query(&cb.id, Some("❌ Переполнение баланса."), true).await;
+                return;
+            };
+
             if s_qty == 1 {
                 s_inv.remove(&item);
             } else {
                 s_inv.insert(item.clone(), json!(s_qty - 1));
             }
             seller_data["inventory"] = Value::Object(s_inv);
-            seller_data["balance"] = json!(seller_data.get("balance").and_then(|v| v.as_i64()).unwrap_or(0) + price);
+            seller_data["balance"] = json!(new_s_bal);
 
             let mut b_inv = buyer_data
                 .get("inventory")
@@ -350,7 +386,7 @@ pub async fn cb_deal(state: &AppState, bot: &BotClient, cb: &CallbackQuery) {
                 .cloned()
                 .unwrap_or_default();
             let b_qty = b_inv.get(&item).and_then(|v| v.as_i64()).unwrap_or(0);
-            b_inv.insert(item.clone(), json!(b_qty + 1));
+            b_inv.insert(item.clone(), json!(b_qty.saturating_add(1)));
             buyer_data["inventory"] = Value::Object(b_inv);
             buyer_data["balance"] = json!(b_bal - price);
 
@@ -403,11 +439,29 @@ pub async fn cb_deal(state: &AppState, bot: &BotClient, cb: &CallbackQuery) {
             let Ok(mut t_data) = state.user_mgr.get_user_data_locked(chat_id, target_id, None, None).await else {
                 return;
             };
+            if t_data.get("is_banned").and_then(|v| v.as_bool()).unwrap_or(false)
+                || s_data.get("is_banned").and_then(|v| v.as_bool()).unwrap_or(false)
+            {
+                drop(_g2);
+                drop(_g1);
+                let _ = bot
+                    .edit_message_text(EditMessageTextParams::new(
+                        chat_id,
+                        msg.message_id,
+                        "❌ Наследство отклонено: один из участников заблокирован.",
+                    ))
+                    .await;
+                let _ = bot.answer_callback_query(&cb.id, None, false).await;
+                return;
+            }
 
-            t_data["balance"] = json!(t_data.get("balance").and_then(|v| v.as_i64()).unwrap_or(0) + total_cash);
-            t_data["bank_deposit"] = json!(t_data.get("bank_deposit").and_then(|v| v.as_i64()).unwrap_or(0) + total_bank);
-            if total_cash + total_bank > 0 {
-                record_unsettled_transfer(&mut t_data, total_cash + total_bank);
+            let t_bal = t_data.get("balance").and_then(|v| v.as_i64()).unwrap_or(0);
+            let t_bank = t_data.get("bank_deposit").and_then(|v| v.as_i64()).unwrap_or(0);
+            t_data["balance"] = json!(t_bal.saturating_add(total_cash));
+            t_data["bank_deposit"] = json!(t_bank.saturating_add(total_bank));
+            let inherited_sum = total_cash.saturating_add(total_bank);
+            if inherited_sum > 0 {
+                record_unsettled_transfer(&mut t_data, inherited_sum);
             }
 
             let mut target_inv = t_data.get("inventory").and_then(|v| v.as_object()).cloned().unwrap_or_default();

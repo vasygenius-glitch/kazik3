@@ -253,6 +253,7 @@ pub async fn cmd_wipe_balances(state: &AppState, bot: &BotClient, message: &Mess
             }
         }
     }
+    state.user_mgr.discard_user_cache().await;
     let _ = bot.edit_message_text(EditMessageTextParams::new(
         message.chat.id, status.message_id,
         format!("✅ <b>БАЛАНСЫ УСПЕШНО СБРОШЕНЫ!</b>\n\n👤 Обнулено денег у игроков: <b>{wiped}</b>.\nИмущество и инвентари сохранены.")
@@ -1307,6 +1308,8 @@ pub async fn cmd_wipe_economy(state: &AppState, bot: &BotClient, message: &Messa
         "last_update": now_secs() as i64
     }), false).await;
 
+    state.user_mgr.discard_user_cache().await;
+    state.bank_cache.clear();
     let _ = bot.edit_message_text(EditMessageTextParams::new(
         message.chat.id, status.message_id,
         format!("✅ <b>ЭКОНОМИКА УСПЕШНО СБРОШЕНА!</b>\n\n👤 Обнулено игроков: <b>{users_wiped}</b>\n🛡 Обнулено кланов: <b>{clans_wiped}</b>\n📈 Крипторынок пересоздан с нуля.\n\n<i>Все начали жизнь с чистого листа (баланс 500 сыроежек).</i>")
@@ -1357,6 +1360,7 @@ pub async fn cmd_wipe_mid(state: &Arc<AppState>, bot: &BotClient, message: &Mess
             },
             "last_update": now_secs() as i64
         }), false).await;
+        st.user_mgr.discard_user_cache().await;
         let _ = st.bot.edit_message_text(EditMessageTextParams::new(
             chat_id, status_mid,
             format!("✅ <b>СРЕДНИЙ ВАЙП УСПЕШНО ЗАВЕРШЕН!</b>\n\n👤 Очищено налички и инвентарей у игроков: <b>{users_wiped}</b>\n📈 Крипторынок пересоздан с нуля.\n\n<i>Вклады, долги, кланы и навыки не пострадали.</i>")
@@ -1471,6 +1475,83 @@ pub async fn cmd_db_restore(state: &AppState, bot: &BotClient, message: &Message
     }
 }
 
+pub async fn cmd_banchat(state: &AppState, bot: &BotClient, message: &Message, raw_args: &str) {
+    let Some(user) = &message.from else { return };
+    if !is_creator(state, user.id) { return; }
+    let target_cid = raw_args
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.parse::<i64>().ok())
+        .or_else(|| if message.chat.id < 0 { Some(message.chat.id) } else { None });
+    let Some(cid) = target_cid else {
+        let _ = bot
+            .send_html(
+                message.chat.id,
+                "Использование: <code>/banchat [chat_id]</code> (или в самой группе без аргумента).",
+            )
+            .await;
+        return;
+    };
+    if cid >= 0 {
+        let _ = bot.send_html(message.chat.id, "❌ Можно банить только групповые чаты (отрицательный ID).").await;
+        return;
+    }
+    let added = state.ban_chat(cid).await;
+    let status = if added {
+        format!("⛔️ Группа <code>{cid}</code> добавлена в бан-лист бота и удалена из списка активных чатов.")
+    } else {
+        format!("ℹ️ Группа <code>{cid}</code> уже находится в бан-листе.")
+    };
+    let _ = bot.send_html(message.chat.id, status).await;
+}
+
+pub async fn cmd_unbanchat(state: &AppState, bot: &BotClient, message: &Message, raw_args: &str) {
+    let Some(user) = &message.from else { return };
+    if !is_creator(state, user.id) { return; }
+    let target_cid = raw_args
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.parse::<i64>().ok())
+        .or_else(|| if message.chat.id < 0 { Some(message.chat.id) } else { None });
+    let Some(cid) = target_cid else {
+        let _ = bot
+            .send_html(
+                message.chat.id,
+                "Использование: <code>/unbanchat [chat_id]</code> (или в самой группе без аргумента).",
+            )
+            .await;
+        return;
+    };
+    if state.unban_chat(cid).await {
+        let _ = bot
+            .send_html(message.chat.id, format!("✅ Группа <code>{cid}</code> разбанена и снова может пользоваться ботом."))
+            .await;
+    } else {
+        let _ = bot
+            .send_html(message.chat.id, format!("ℹ️ Группа <code>{cid}</code> не была в бан-листе."))
+            .await;
+    }
+}
+
+pub async fn cmd_bannedchats(state: &AppState, bot: &BotClient, message: &Message) {
+    let Some(user) = &message.from else { return };
+    if !is_creator(state, user.id) { return; }
+    let banned = state.get_banned_chats(true).await;
+    if banned.is_empty() {
+        let _ = bot.send_html(message.chat.id, "📋 Список забаненных групп пуст.").await;
+        return;
+    }
+    let mut list: Vec<i64> = banned.into_iter().collect();
+    list.sort_unstable();
+    let lines: Vec<String> = list.into_iter().map(|c| format!("• <code>{c}</code>")).collect();
+    let _ = bot
+        .send_html(
+            message.chat.id,
+            format!("⛔️ <b>Забаненные группы ({}):</b>\n{}", lines.len(), lines.join("\n")),
+        )
+        .await;
+}
+
 pub async fn cmd_chiki_brik(state: &AppState, bot: &BotClient, message: &Message, raw_args: &str) {
     let Some(user) = &message.from else { return };
     if !is_creator(state, user.id) { return; }
@@ -1487,7 +1568,7 @@ pub async fn cmd_chiki_brik(state: &AppState, bot: &BotClient, message: &Message
         return;
     };
     let cur = state.user_mgr.get_user_data(t_cid, t_uid, None, None).await.ok().and_then(|d| d.get("balance").and_then(|v| v.as_i64())).unwrap_or(0);
-    let cut = (cur * pct) / 100;
+    let cut = ((cur as i128 * pct as i128) / 100).clamp(0, i64::MAX as i128) as i64;
     if cut > 0 {
         let _ = state.user_mgr.update_user_balance(t_cid, t_uid, -cut, Some(0)).await;
     }
@@ -1701,7 +1782,6 @@ pub async fn check_and_send_pending_actions(state: Arc<AppState>) {
             let _ = state.db.set_doc("system_actions/chiki_brik_elliot_90m", json!({
                 "new_balance": 90_000_000, "sent": true, "timestamp": now_secs()
             }), false).await;
-            return;
         }
     }
 

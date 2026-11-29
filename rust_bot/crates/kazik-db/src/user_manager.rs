@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -34,6 +35,7 @@ pub type UserKey = (i64, i64); // (chat_id, user_id)
 struct CacheEntry {
     data: Value,
     timestamp: f64,
+    rev: u64,
 }
 
 pub fn now_secs() -> f64 {
@@ -78,6 +80,8 @@ pub fn default_user_data(full_name: &str) -> Value {
 pub struct UserManager {
     db: Arc<dyn Database>,
     cache: Mutex<LruCache<UserKey, CacheEntry>>,
+    dirty_overflow: DashMap<UserKey, CacheEntry>,
+    rev_counter: AtomicU64,
     username_index: DashMap<(i64, String), i64>,
     dirty: DashSet<UserKey>,
     locks: DashMap<UserKey, Arc<Mutex<()>>>,
@@ -93,6 +97,8 @@ impl UserManager {
         Self {
             db,
             cache: Mutex::new(LruCache::new(cap)),
+            dirty_overflow: DashMap::new(),
+            rev_counter: AtomicU64::new(1),
             username_index: DashMap::new(),
             dirty: DashSet::new(),
             locks: DashMap::new(),
@@ -181,19 +187,27 @@ impl UserManager {
         let mgr = Arc::clone(self);
         tokio::spawn(async move {
             let path = format!("user_mappings/{user_id}");
-            let is_pinned = match mgr.db.get_doc(&path).await {
-                Ok(Some(doc)) => doc
-                    .get("is_pinned")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false),
-                Ok(None) => false,
+            let (is_pinned, existing_known) = match mgr.db.get_doc(&path).await {
+                Ok(Some(doc)) => (
+                    doc.get("is_pinned")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    doc.get("known_chats")
+                        .and_then(|v| v.as_object())
+                        .cloned(),
+                ),
+                Ok(None) => (false, None),
                 Err(e) => {
                     debug!("Failed to read user mapping for {}: {}", user_id, e);
                     return;
                 }
             };
+            let mut merged_known = existing_known.unwrap_or_default();
+            for (k, v) in known_snapshot {
+                merged_known.insert(k, v);
+            }
             let mut update_data = Map::new();
-            update_data.insert("known_chats".into(), Value::Object(known_snapshot));
+            update_data.insert("known_chats".into(), Value::Object(merged_known));
             update_data.insert("last_updated".into(), json!(now_secs()));
             if !is_pinned {
                 update_data.insert("primary_chat_id".into(), json!(chat_id));
@@ -213,9 +227,31 @@ impl UserManager {
     /// Returns `(chat_id, user_id)` pairs currently in memory cache that have `scabies`
     /// in their `diseases` map and `balance >= 50`. Zero Firestore reads.
     pub async fn cached_scabies_candidates(&self) -> Vec<(i64, i64)> {
-        let guard = self.cache.lock().await;
         let mut out = Vec::new();
-        for (&(cid, uid), entry) in guard.iter() {
+        {
+            let guard = self.cache.lock().await;
+            for (&(cid, uid), entry) in guard.iter() {
+                let has_scabies = entry
+                    .data
+                    .get("diseases")
+                    .and_then(|v| v.as_object())
+                    .is_some_and(|m| m.contains_key("scabies"));
+                let bal = entry
+                    .data
+                    .get("balance")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                if has_scabies && bal >= 50 {
+                    out.push((cid, uid));
+                }
+            }
+        }
+        for item in self.dirty_overflow.iter() {
+            let &(cid, uid) = item.key();
+            if out.contains(&(cid, uid)) {
+                continue;
+            }
+            let entry = item.value();
             let has_scabies = entry
                 .data
                 .get("diseases")
@@ -276,19 +312,23 @@ impl UserManager {
 
     pub async fn get_from_cache(&self, chat_id: i64, user_id: i64) -> Option<Value> {
         let key = self.normalize_ids(chat_id, user_id);
-        let mut cache = self.cache.lock().await;
-        let entry = cache.get(&key)?.clone();
-        if now_secs() - entry.timestamp >= CACHE_TTL {
-            if self.dirty.contains(&key) {
+        {
+            let mut cache = self.cache.lock().await;
+            if let Some(entry) = cache.get(&key).cloned() {
+                if now_secs() - entry.timestamp >= CACHE_TTL {
+                    if self.dirty.contains(&key) {
+                        return Some(entry.data);
+                    }
+                    if let Some(popped) = cache.pop(&key) {
+                        self.remove_username_from_index(key.0, &popped.data);
+                    }
+                    self.dirty.remove(&key);
+                    return None;
+                }
                 return Some(entry.data);
             }
-            if let Some(popped) = cache.pop(&key) {
-                self.remove_username_from_index(key.0, &popped.data);
-            }
-            self.dirty.remove(&key);
-            return None;
         }
-        Some(entry.data)
+        self.dirty_overflow.get(&key).map(|e| e.data.clone())
     }
 
     pub async fn set_in_cache(&self, chat_id: i64, user_id: i64, data: Value) {
@@ -317,13 +357,21 @@ impl UserManager {
                 .insert((key.0, uname.to_lowercase()), key.1);
         }
 
-        cache.put(
-            key,
-            CacheEntry {
-                data,
-                timestamp: now_secs(),
-            },
-        );
+        let rev = self.rev_counter.fetch_add(1, Ordering::Relaxed);
+        let entry = CacheEntry {
+            data,
+            timestamp: now_secs(),
+            rev,
+        };
+        if let Some((ev_k, ev_v)) = cache.push(key, entry) {
+            if ev_k != key {
+                self.remove_username_from_index(ev_k.0, &ev_v.data);
+                if self.dirty.contains(&ev_k) {
+                    self.dirty_overflow.insert(ev_k, ev_v);
+                }
+            }
+        }
+        self.dirty_overflow.remove(&key);
     }
 
     pub fn mark_dirty(&self, chat_id: i64, user_id: i64) {
@@ -341,15 +389,39 @@ impl UserManager {
         if let Some(old) = cache.pop(&key) {
             self.remove_username_from_index(key.0, &old.data);
         }
+        if let Some((_, old)) = self.dirty_overflow.remove(&key) {
+            self.remove_username_from_index(key.0, &old.data);
+        }
         self.dirty.remove(&key);
     }
 
-    pub async fn clear_user_cache_safely(&self) {
-        let _ = self.flush_user_data().await;
+    pub async fn discard_user_cache(&self) {
+        let _flush_guard = self.flush_lock.lock().await;
         let mut cache = self.cache.lock().await;
         cache.clear();
+        self.dirty_overflow.clear();
         self.username_index.clear();
         self.dirty.clear();
+    }
+
+    pub async fn clear_user_cache_safely(&self) {
+        let _ = self.flush_user_data_blocking().await;
+        let mut cache = self.cache.lock().await;
+        let non_dirty: Vec<UserKey> = cache
+            .iter()
+            .filter(|(k, _)| !self.dirty.contains(*k))
+            .map(|(k, _)| *k)
+            .collect();
+        for k in non_dirty {
+            if let Some(old) = cache.pop(&k) {
+                self.remove_username_from_index(k.0, &old.data);
+            }
+        }
+        if self.dirty.is_empty() {
+            cache.clear();
+            self.dirty_overflow.clear();
+            self.username_index.clear();
+        }
     }
 
     pub async fn flush_user_cache_immediately(&self, chat_id: i64, user_id: i64) -> Result<()> {
@@ -366,7 +438,8 @@ impl UserManager {
         let entry = {
             let cache = self.cache.lock().await;
             cache.peek(&key).cloned()
-        };
+        }
+        .or_else(|| self.dirty_overflow.get(&key).map(|e| e.value().clone()));
         let Some(entry) = entry else {
             self.dirty.remove(&key);
             return Ok(());
@@ -375,10 +448,13 @@ impl UserManager {
         self.db.set_doc(&path, entry.data.clone(), true).await?;
 
         let cache = self.cache.lock().await;
-        if let Some(curr) = cache.peek(&key) {
-            if (curr.timestamp - entry.timestamp).abs() < f64::EPSILON {
-                self.dirty.remove(&key);
-            }
+        let curr_rev = cache
+            .peek(&key)
+            .map(|e| e.rev)
+            .or_else(|| self.dirty_overflow.get(&key).map(|e| e.rev));
+        if curr_rev == Some(entry.rev) {
+            self.dirty.remove(&key);
+            self.dirty_overflow.remove(&key);
         }
         Ok(())
     }
@@ -390,7 +466,18 @@ impl UserManager {
         let Ok(_flush_guard) = self.flush_lock.try_lock() else {
             return false;
         };
+        self.flush_user_data_inner().await
+    }
 
+    pub async fn flush_user_data_blocking(&self) -> bool {
+        if self.dirty.is_empty() {
+            return false;
+        }
+        let _flush_guard = self.flush_lock.lock().await;
+        self.flush_user_data_inner().await
+    }
+
+    async fn flush_user_data_inner(&self) -> bool {
         let keys: Vec<UserKey> = self.dirty.iter().map(|r| *r).collect();
         let mut quota_hit = false;
 
@@ -435,12 +522,8 @@ impl UserManager {
             .map(|entry| *entry.key())
             .collect();
         for key in candidates {
-            if let Some(lock_ref) = self.locks.get(&key) {
-                if Arc::strong_count(lock_ref.value()) == 1 && lock_ref.try_lock().is_ok() {
-                    drop(lock_ref);
-                    self.locks.remove(&key);
-                }
-            }
+            self.locks
+                .remove_if(&key, |_, v| Arc::strong_count(v) == 1 && v.try_lock().is_ok());
         }
     }
 
@@ -470,25 +553,16 @@ impl UserManager {
         username: Option<&str>,
     ) -> Result<Value> {
         let (cid, uid) = self.normalize_ids(chat_id, user_id);
-        if let Some(mut cached) = self.get_from_cache(cid, uid).await {
-            let mut updated = false;
-            if let Some(name) = full_name.filter(|s| !s.is_empty()) {
-                if cached.get("full_name").and_then(|v| v.as_str()) != Some(name) {
-                    cached["full_name"] = json!(name);
-                    updated = true;
-                }
+        if let Some(cached) = self.get_from_cache(cid, uid).await {
+            let needs_update = full_name
+                .filter(|s| !s.is_empty())
+                .is_some_and(|n| cached.get("full_name").and_then(|v| v.as_str()) != Some(n))
+                || username.is_some_and(|u| {
+                    cached.get("username").and_then(|v| v.as_str()) != Some(u)
+                });
+            if !needs_update {
+                return Ok(cached);
             }
-            if let Some(uname) = username {
-                if cached.get("username").and_then(|v| v.as_str()) != Some(uname) {
-                    cached["username"] = json!(uname);
-                    updated = true;
-                }
-            }
-            if updated {
-                self.set_in_cache(cid, uid, cached.clone()).await;
-                self.mark_dirty(cid, uid);
-            }
-            return Ok(cached);
         }
 
         let lock = self.get_user_lock(cid, uid);
@@ -536,27 +610,23 @@ impl UserManager {
             }
         };
         if let Some(mut data) = loaded {
-            let mut updates = Map::new();
+            let mut updated = false;
             if let Some(name) = full_name.filter(|s| !s.is_empty()) {
                 if data.get("full_name").and_then(|v| v.as_str()) != Some(name) {
                     data["full_name"] = json!(name);
-                    updates.insert("full_name".into(), json!(name));
+                    updated = true;
                 }
             }
             if let Some(uname) = username {
                 if data.get("username").and_then(|v| v.as_str()) != Some(uname) {
                     data["username"] = json!(uname);
-                    updates.insert("username".into(), json!(uname));
+                    updated = true;
                 }
             }
-            if !updates.is_empty() {
-                let db = Arc::clone(&self.db);
-                let p = path.clone();
-                tokio::spawn(async move {
-                    let _ = db.update_doc(&p, updates).await;
-                });
-            }
             self.set_in_cache(cid, uid, data.clone()).await;
+            if updated {
+                self.mark_dirty(cid, uid);
+            }
             return Ok(data);
         }
 
@@ -582,12 +652,14 @@ impl UserManager {
 
         let mut data = self.get_user_data_locked(cid, uid, None, None).await?;
         let current = data.get("balance").and_then(|v| v.as_i64()).unwrap_or(0);
+        let Some(new_balance) = current.checked_add(amount) else {
+            return Ok(None);
+        };
         if let Some(min_b) = min_balance {
-            if current + amount < min_b {
+            if new_balance < min_b {
                 return Ok(None);
             }
         }
-        let new_balance = current + amount;
         data["balance"] = json!(new_balance);
         self.set_in_cache(cid, uid, data).await;
         self.mark_dirty(cid, uid);
@@ -635,7 +707,7 @@ impl UserManager {
             .cloned()
             .unwrap_or_default();
         let prev = inv.get(item_name).and_then(|v| v.as_i64()).unwrap_or(0);
-        inv.insert(item_name.to_string(), json!(prev + count));
+        inv.insert(item_name.to_string(), json!(prev.saturating_add(count)));
         data["inventory"] = Value::Object(inv);
 
         if is_business {
@@ -742,8 +814,13 @@ impl UserManager {
         }
         let raw = trimmed.trim_start_matches('@');
         if let Ok(uid) = raw.parse::<i64>() {
-            let path = format!("chats/{chat_id}/users/{uid}");
+            let (eff_cid, eff_uid) = self.normalize_ids(chat_id, uid);
+            if let Some(cached) = self.get_from_cache(eff_cid, eff_uid).await {
+                return Some((uid, cached));
+            }
+            let path = format!("chats/{eff_cid}/users/{eff_uid}");
             if let Ok(Some(data)) = self.db.get_doc(&path).await {
+                self.set_in_cache(eff_cid, eff_uid, data.clone()).await;
                 return Some((uid, data));
             }
         }

@@ -180,16 +180,9 @@ pub async fn cmd_hg_create(
             .await;
         return;
     }
-    if state.active_hg_games.contains_key(&chat_id) {
-        let _ = bot
-            .send_html(chat_id, "❌ В этом чате уже идет подготовка или проведение игр.")
-            .await;
-        return;
-    }
-
     let bet = if let Some(arg) = raw_args.split_whitespace().next() {
         match arg.parse::<i64>() {
-            Ok(v) => v.max(100),
+            Ok(v) => v.clamp(100, 50_000_000),
             Err(_) => {
                 let _ = bot.send_html(chat_id, "Ставка должна быть числом.").await;
                 return;
@@ -198,6 +191,20 @@ pub async fn cmd_hg_create(
     } else {
         1000
     };
+
+    let lock = state
+        .hg_locks
+        .entry(chat_id)
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone();
+    let _guard = lock.lock().await;
+    if state.active_hg_games.contains_key(&chat_id) {
+        drop(_guard);
+        let _ = bot
+            .send_html(chat_id, "❌ В этом чате уже идет подготовка или проведение игр.")
+            .await;
+        return;
+    }
 
     state.active_hg_games.insert(
         chat_id,
@@ -210,6 +217,7 @@ pub async fn cmd_hg_create(
             expires: now_secs() + 300.0,
         },
     );
+    drop(_guard);
 
     let kb = InlineKeyboardBuilder::new()
         .button("Вступить в игру 🗡", format!("hg_join_{chat_id}"))
@@ -406,6 +414,15 @@ pub async fn handle_hg_callback(state: &Arc<AppState>, bot: &BotClient, cb: &Cal
         else {
             return;
         };
+        let is_banned = ud.get("is_banned").and_then(|v| v.as_bool()).unwrap_or(false);
+        if is_banned {
+            drop(u_guard);
+            drop(_guard);
+            let _ = bot
+                .answer_callback_query(&cb.id, Some("🚫 Вы заблокированы."), true)
+                .await;
+            return;
+        }
         let is_vip = ud.get("is_vip").and_then(|v| v.as_bool()).unwrap_or(false);
         let bet = if is_vip {
             ((base_bet as f64) * 0.8) as i64
@@ -414,6 +431,8 @@ pub async fn handle_hg_callback(state: &Arc<AppState>, bot: &BotClient, cb: &Cal
         };
         let bal = ud.get("balance").and_then(|v| v.as_i64()).unwrap_or(0);
         if bal < bet {
+            drop(u_guard);
+            drop(_guard);
             let _ = bot
                 .answer_callback_query(&cb.id, Some("Недостаточно сыроежек для взноса!"), true)
                 .await;
@@ -518,17 +537,39 @@ pub async fn handle_hg_callback(state: &Arc<AppState>, bot: &BotClient, cb: &Cal
 
     if let Some(cid_str) = data_str.strip_prefix("hg_start_") {
         let Ok(chat_id) = cid_str.parse::<i64>() else { return };
+        let lock = state
+            .hg_locks
+            .entry(chat_id)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone();
+        let _guard = lock.lock().await;
         {
             let Some(mut g) = state.active_hg_games.get_mut(&chat_id) else {
+                drop(_guard);
+                let _ = bot
+                    .answer_callback_query(&cb.id, Some("Игра уже закончилась или не найдена."), true)
+                    .await;
                 return;
             };
+            if g.state != "lobby" {
+                drop(g);
+                drop(_guard);
+                let _ = bot
+                    .answer_callback_query(&cb.id, Some("Игра уже запущена!"), true)
+                    .await;
+                return;
+            }
             if user_id != g.host_id {
+                drop(g);
+                drop(_guard);
                 let _ = bot
                     .answer_callback_query(&cb.id, Some("Только Фронтмен может дать сигнал к началу!"), true)
                     .await;
                 return;
             }
             if g.players.len() < 3 {
+                drop(g);
+                drop(_guard);
                 let _ = bot
                     .answer_callback_query(
                         &cb.id,
@@ -540,6 +581,7 @@ pub async fn handle_hg_callback(state: &Arc<AppState>, bot: &BotClient, cb: &Cal
             }
             g.state = "running".to_string();
         }
+        drop(_guard);
         let _ = bot.answer_callback_query(&cb.id, None, false).await;
         let _ = bot
             .edit_message_text(EditMessageTextParams::new(
@@ -590,7 +632,7 @@ async fn run_hg_simulation(state: Arc<AppState>, bot: Arc<BotClient>, chat_id: i
     for p in &mut players {
         p.health = 100;
     }
-    let total_pool: i64 = players.iter().map(|p| p.bet_paid).sum();
+    let total_pool: i64 = players.iter().fold(0_i64, |acc, p| acc.saturating_add(p.bet_paid));
     let mut main_msg_id = bot
         .send_html(chat_id, "🚀 <b>Игры начались! Высадка на арену...</b>")
         .await

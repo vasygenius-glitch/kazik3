@@ -340,7 +340,7 @@ pub async fn handle_stocks_callback(state: &AppState, bot: &BotClient, cb: &Call
         if parts.len() < 2 {
             return;
         }
-        let qty = parts[0].parse::<i64>().unwrap_or(1).max(1);
+        let qty = parts[0].parse::<i64>().unwrap_or(1).clamp(1, 100_000_000);
         let cid = parts[1];
 
         let (data, companies) = get_stocks_db(state).await;
@@ -352,6 +352,9 @@ pub async fn handle_stocks_callback(state: &AppState, bot: &BotClient, cb: &Call
             .and_then(|a| a.last())
             .and_then(|v| v.as_f64())
             .unwrap_or(1000.0);
+        if !price.is_finite() || price <= 0.0 {
+            return;
+        }
 
         let base_tax = state.tax_cache.get_global_tax(&state.db).await;
         let eff_cid = state.user_mgr.resolve_chat_id(chat_id, user_id);
@@ -364,6 +367,13 @@ pub async fn handle_stocks_callback(state: &AppState, bot: &BotClient, cb: &Call
         else {
             return;
         };
+        if ud.get("is_banned").and_then(|v| v.as_bool()).unwrap_or(false) {
+            drop(_guard);
+            let _ = bot
+                .answer_callback_query(&cb.id, Some("🚫 Вы заблокированы."), true)
+                .await;
+            return;
+        }
         let balance = ud.get("balance").and_then(|v| v.as_i64()).unwrap_or(0);
         let neg_lvl = ud
             .get("skills")
@@ -373,8 +383,17 @@ pub async fn handle_stocks_callback(state: &AppState, bot: &BotClient, cb: &Call
         let pet_id = ud.get("pet").and_then(|p| p.get("id")).and_then(|v| v.as_str());
         let tax_rate = calculate_progressive_tax(&state.cache, balance, base_tax, neg_lvl, pet_id);
 
-        let total_cost = ((price * (qty as f64)) * (1.0 + (tax_rate as f64) / 100.0)) as i64;
+        let total_cost_f = (price * (qty as f64)) * (1.0 + (tax_rate as f64) / 100.0);
+        if !total_cost_f.is_finite() || total_cost_f > (i64::MAX as f64) {
+            drop(_guard);
+            let _ = bot
+                .answer_callback_query(&cb.id, Some("❌ Слишком большая сумма покупки."), true)
+                .await;
+            return;
+        }
+        let total_cost = (total_cost_f as i64).max(1);
         if balance < total_cost {
+            drop(_guard);
             let _ = bot
                 .answer_callback_query(
                     &cb.id,
@@ -394,7 +413,14 @@ pub async fn handle_stocks_callback(state: &AppState, bot: &BotClient, cb: &Call
             .cloned()
             .unwrap_or_default();
         let prev_q = port.get(cid).and_then(|v| v.as_i64()).unwrap_or(0);
-        port.insert(cid.to_string(), json!(prev_q + qty));
+        let Some(new_q) = prev_q.checked_add(qty) else {
+            drop(_guard);
+            let _ = bot
+                .answer_callback_query(&cb.id, Some("❌ Достигнут максимум акций."), true)
+                .await;
+            return;
+        };
+        port.insert(cid.to_string(), json!(new_q));
         ud["stocks_portfolio"] = Value::Object(port);
         state.user_mgr.set_in_cache(eff_cid, user_id, ud).await;
         state.user_mgr.mark_dirty(eff_cid, user_id);
@@ -440,6 +466,13 @@ pub async fn handle_stocks_callback(state: &AppState, bot: &BotClient, cb: &Call
         else {
             return;
         };
+        if ud.get("is_banned").and_then(|v| v.as_bool()).unwrap_or(false) {
+            drop(_guard);
+            let _ = bot
+                .answer_callback_query(&cb.id, Some("🚫 Вы заблокированы."), true)
+                .await;
+            return;
+        }
         let mut port = ud
             .get("stocks_portfolio")
             .and_then(|v| v.as_object())
@@ -447,6 +480,7 @@ pub async fn handle_stocks_callback(state: &AppState, bot: &BotClient, cb: &Call
             .unwrap_or_default();
         let cur_q = port.get(cid).and_then(|v| v.as_i64()).unwrap_or(0);
         if cur_q <= 0 {
+            drop(_guard);
             let _ = bot
                 .answer_callback_query(&cb.id, Some("❌ У вас нет акций этой компании."), true)
                 .await;
@@ -455,9 +489,10 @@ pub async fn handle_stocks_callback(state: &AppState, bot: &BotClient, cb: &Call
         let qty = if qty_str == "all" {
             cur_q
         } else {
-            qty_str.parse::<i64>().unwrap_or(1).max(1)
+            qty_str.parse::<i64>().unwrap_or(1).clamp(1, 100_000_000)
         };
         if cur_q < qty {
+            drop(_guard);
             let _ = bot
                 .answer_callback_query(&cb.id, Some("❌ Недостаточно акций для продажи."), true)
                 .await;
@@ -472,7 +507,7 @@ pub async fn handle_stocks_callback(state: &AppState, bot: &BotClient, cb: &Call
             .unwrap_or(0);
         let pet_id = ud.get("pet").and_then(|p| p.get("id")).and_then(|v| v.as_str());
         let tax_rate = calculate_progressive_tax(&state.cache, balance, base_tax, neg_lvl, pet_id);
-        let total_tax = 5 + tax_rate;
+        let total_tax = (5 + tax_rate).min(95);
         let profit = ((price * (qty as f64)) * (1.0 - (total_tax as f64) / 100.0)) as i64;
 
         let rem = cur_q - qty;
@@ -481,7 +516,7 @@ pub async fn handle_stocks_callback(state: &AppState, bot: &BotClient, cb: &Call
         } else {
             port.insert(cid.to_string(), json!(rem));
         }
-        ud["balance"] = json!(balance + profit);
+        ud["balance"] = json!(balance.saturating_add(profit));
         ud["stocks_portfolio"] = Value::Object(port);
         state.user_mgr.set_in_cache(eff_cid, user_id, ud).await;
         state.user_mgr.mark_dirty(eff_cid, user_id);

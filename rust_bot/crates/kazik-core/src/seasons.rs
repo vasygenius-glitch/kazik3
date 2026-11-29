@@ -905,6 +905,11 @@ pub async fn execute_full_economy_wipe(
         }
     }
 
+    state.user_mgr.discard_user_cache().await;
+    if wipe_banks {
+        state.bank_cache.clear();
+    }
+
     (users_wiped, banks_wiped, clans_wiped)
 }
 

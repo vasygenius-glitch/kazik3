@@ -87,7 +87,7 @@ pub async fn cmd_dice(state: &AppState, bot: &BotClient, message: &Message, raw_
     }
 
     let balance = data.get("balance").and_then(|v| v.as_i64()).unwrap_or(0);
-    if balance - bet < -5000 {
+    if (balance as i128) - (bet as i128) < -5000 {
         let _ = bot
             .send_html(chat_id, "Ваш кредитный лимит (-5000) исчерпан. Пополните баланс.")
             .await;
@@ -103,6 +103,12 @@ pub async fn cb_dice_confirm(state: &AppState, bot: &Arc<BotClient>, cb: &Callba
     let Some(bet) = parts.get(3).and_then(|s| s.parse::<i64>().ok()) else {
         return;
     };
+    if !(100..=50_000_000).contains(&bet) {
+        let _ = bot
+            .answer_callback_query(&cb.id, Some("❌ Некорректная ставка."), true)
+            .await;
+        return;
+    }
     let owner_id = parts.get(4).and_then(|s| s.parse::<i64>().ok());
     if owner_id.is_some_and(|oid| cb.from.id != oid) {
         let _ = bot
@@ -226,11 +232,13 @@ pub async fn cmd_slots(state: &AppState, bot: &BotClient, message: &Message, raw
         let _ = bot.send_html(chat_id, "Числом!").await;
         return;
     };
-    if bet < 10 {
-        let _ = bot.send_html(chat_id, "Минимальная ставка — 10.").await;
+    if !(10..=50_000_000).contains(&bet) {
+        let _ = bot
+            .send_html(chat_id, "Ставка должна быть от 10 до 50 000 000.")
+            .await;
         return;
     }
-    if data.get("balance").and_then(|v| v.as_i64()).unwrap_or(0) - bet < -5000 {
+    if (data.get("balance").and_then(|v| v.as_i64()).unwrap_or(0) as i128) - (bet as i128) < -5000 {
         let _ = bot.send_html(chat_id, "Кредит!").await;
         return;
     }
@@ -244,6 +252,12 @@ pub async fn cb_slots_confirm(state: &AppState, bot: &Arc<BotClient>, cb: &Callb
     let Some(bet) = parts.get(3).and_then(|s| s.parse::<i64>().ok()) else {
         return;
     };
+    if !(10..=50_000_000).contains(&bet) {
+        let _ = bot
+            .answer_callback_query(&cb.id, Some("❌ Некорректная ставка."), true)
+            .await;
+        return;
+    }
     let owner_id = parts.get(4).and_then(|s| s.parse::<i64>().ok());
     if owner_id.is_some_and(|oid| cb.from.id != oid) {
         let _ = bot
@@ -298,6 +312,7 @@ pub async fn cb_slots_confirm(state: &AppState, bot: &Arc<BotClient>, cb: &Callb
         )
         .await
     else {
+        let _ = state.user_mgr.update_user_balance(chat_id, user_id, bet, None).await;
         state.confirm_locks.release(chat_id, message_id);
         return;
     };
@@ -491,11 +506,11 @@ pub async fn cmd_roulette(state: &AppState, bot: &BotClient, message: &Message, 
         let _ = bot.send_html(chat_id, "Нужны числа.").await;
         return;
     };
-    if bet < 100 || !(1..=36).contains(&guess) {
+    if !(100..=50_000_000).contains(&bet) || !(1..=36).contains(&guess) {
         let _ = bot.send_html(chat_id, "Ошибка параметров.").await;
         return;
     }
-    if data.get("balance").and_then(|v| v.as_i64()).unwrap_or(0) - bet < -5000 {
+    if (data.get("balance").and_then(|v| v.as_i64()).unwrap_or(0) as i128) - (bet as i128) < -5000 {
         let _ = bot.send_html(chat_id, "Лимит!").await;
         return;
     }
@@ -515,6 +530,12 @@ pub async fn cb_roulette_confirm(state: &AppState, bot: &Arc<BotClient>, cb: &Ca
     let Some(guess) = parts.get(5).and_then(|s| s.parse::<i64>().ok()) else {
         return;
     };
+    if !(100..=50_000_000).contains(&bet) || !(1..=36).contains(&guess) {
+        let _ = bot
+            .answer_callback_query(&cb.id, Some("❌ Некорректные параметры ставки."), true)
+            .await;
+        return;
+    }
     if cb.from.id != owner_id {
         let _ = bot
             .answer_callback_query(&cb.id, Some("⛔ Это не ваша игра!"), true)
@@ -562,6 +583,7 @@ pub async fn cb_roulette_confirm(state: &AppState, bot: &Arc<BotClient>, cb: &Ca
         .send_html(chat_id, roulette_frame(-1, "??", bet, &title, guess))
         .await
     else {
+        let _ = state.user_mgr.update_user_balance(chat_id, user_id, bet, None).await;
         state.confirm_locks.release(chat_id, message_id);
         return;
     };

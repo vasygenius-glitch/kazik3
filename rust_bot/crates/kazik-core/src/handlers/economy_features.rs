@@ -306,20 +306,22 @@ pub async fn cmd_steal(state: &Arc<AppState>, bot: &BotClient, message: &Message
     thief_data["last_steal_time"] = json!(now);
 
     let msg_text = if roll > 95 {
-        let mut fine = (thief_balance * pct_reverse) / 100;
-        fine = fine.clamp(100, thief_balance.min(50_000));
-        thief_data["balance"] = json!(thief_balance - fine);
-        target_data["balance"] = json!(target_balance + fine);
+        let fine_raw = (((thief_balance as i128) * (pct_reverse as i128)) / 100).clamp(0, i64::MAX as i128) as i64;
+        let max_fine = thief_balance.min(50_000);
+        let fine = fine_raw.min(max_fine).max(100.min(max_fine));
+        thief_data["balance"] = json!(thief_balance.saturating_sub(fine));
+        target_data["balance"] = json!(target_balance.saturating_add(fine));
         format!(
             "🚨 <b>КРИТИЧЕСКИЙ ПРОВАЛ!</b>\n\n\
              {safe_thief} полез в карман к <b>{target_display}</b>, но спалился и сам лишился <b>{}</b> сыроежек в пользу жертвы!",
             format_spaces(fine)
         )
     } else if roll <= chance {
-        let raw_amt = (target_balance * pct_steal) / 100;
-        let stolen = raw_amt.clamp(100, target_balance.min(1000));
-        thief_data["balance"] = json!(thief_balance + stolen);
-        target_data["balance"] = json!((target_balance - stolen).max(0));
+        let raw_amt = (((target_balance as i128) * (pct_steal as i128)) / 100).clamp(0, i64::MAX as i128) as i64;
+        let max_steal = target_balance.min(1000);
+        let stolen = raw_amt.min(max_steal).max(100.min(max_steal));
+        thief_data["balance"] = json!(thief_balance.saturating_add(stolen));
+        target_data["balance"] = json!((target_balance.saturating_sub(stolen)).max(0));
         let mut note = format!(
             "🥷 <b>УСПЕШНАЯ КРАЖА!</b>\n\n\
              {safe_thief} незаметно стащил <b>{}</b> сыроежек у игрока <b>{target_display}</b>!",
@@ -331,7 +333,8 @@ pub async fn cmd_steal(state: &Arc<AppState>, bot: &BotClient, message: &Message
         note
     } else {
         let fine_pct = if has_mask { 3 } else { 10 };
-        let fine = ((thief_balance * fine_pct) / 100).max(1000).min(thief_balance);
+        let fine_raw = (((thief_balance as i128) * (fine_pct as i128)) / 100).clamp(0, i64::MAX as i128) as i64;
+        let fine = fine_raw.max(1000).min(thief_balance);
         if has_mask {
             let prev = thief_inv.get("mask").and_then(|v| v.as_i64()).unwrap_or(0);
             if prev <= 1 {
@@ -340,7 +343,7 @@ pub async fn cmd_steal(state: &Arc<AppState>, bot: &BotClient, message: &Message
                 thief_inv.insert("mask".into(), json!(prev - 1));
             }
         }
-        thief_data["balance"] = json!(thief_balance - fine);
+        thief_data["balance"] = json!(thief_balance.saturating_sub(fine));
         let mut note = format!(
             "🚔 <b>ПОЛИЦИЯ ПОЙМАЛА ВОРА!</b>\n\n\
              {safe_thief} не смог обокрасть <b>{target_display}</b> и заплатил штраф <b>{}</b> сыроежек.",

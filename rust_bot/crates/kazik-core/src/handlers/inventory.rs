@@ -678,12 +678,15 @@ async fn confirm_inv_sell(state: &AppState, bot: &BotClient, cb: &CallbackQuery,
             upgrade_refund = (invested as f64 * SELL_RATIO) as i64;
         }
     }
-    let total_payout = base_unit_price * sell_count + upgrade_refund;
+    let total_payout = base_unit_price
+        .checked_mul(sell_count)
+        .and_then(|v| v.checked_add(upgrade_refund))
+        .unwrap_or(i64::MAX);
 
     let new_qty = owned_qty - sell_count;
     if new_qty <= 0 {
         inv.remove(item_id);
-        if info.cat == "biz" {
+        if matches!(info.action, ItemAction::Business) {
             biz_levels.remove(item_id);
         }
     } else {
@@ -691,7 +694,7 @@ async fn confirm_inv_sell(state: &AppState, bot: &BotClient, cb: &CallbackQuery,
     }
 
     let bal = data.get("balance").and_then(|v| v.as_i64()).unwrap_or(0);
-    data["balance"] = json!(bal + total_payout);
+    data["balance"] = json!(bal.saturating_add(total_payout));
     data["inventory"] = Value::Object(inv);
     data["biz_levels"] = Value::Object(biz_levels);
 

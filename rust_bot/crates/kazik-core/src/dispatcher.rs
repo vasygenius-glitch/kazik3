@@ -675,6 +675,9 @@ impl Dispatcher {
                 "allow" => { creator::cmd_allow(&self.state, &self.state.bot, &msg, args).await; return; }
                 "disallow" => { creator::cmd_disallow(&self.state, &self.state.bot, &msg, args).await; return; }
                 "whitelist" => { creator::cmd_whitelist(&self.state, &self.state.bot, &msg).await; return; }
+                "banchat" | "банчата" => { creator::cmd_banchat(&self.state, &self.state.bot, &msg, args).await; return; }
+                "unbanchat" | "разбанчата" => { creator::cmd_unbanchat(&self.state, &self.state.bot, &msg, args).await; return; }
+                "bannedchats" | "банчаты" => { creator::cmd_bannedchats(&self.state, &self.state.bot, &msg).await; return; }
                 "setchance" => { creator::cmd_setchance(&self.state, &self.state.bot, &msg, args).await; return; }
                 "info" => { creator::cmd_info(&self.state, &self.state.bot, &msg).await; return; }
                 "nalog" => { creator::cmd_nalog(&self.state, &self.state.bot, &msg, args).await; return; }
@@ -825,8 +828,17 @@ impl Dispatcher {
             jackpot::cmd_jackpot(&self.state, &self.state.bot, &msg, after_cmd).await;
             return;
         }
-        if lower.starts_with("вызвать на дуэль") || lower.starts_with("дуэль") {
-            rp_clans::cmd_duel(&self.state, &self.state.bot, &msg, after_cmd).await;
+        if lower == "вызвать на дуэль"
+            || lower.starts_with("вызвать на дуэль ")
+            || lower == "дуэль"
+            || lower.starts_with("дуэль ")
+        {
+            let duel_args = if lower.starts_with("вызвать на дуэль") {
+                text.split_whitespace().skip(3).collect::<Vec<_>>().join(" ")
+            } else {
+                after_cmd.to_string()
+            };
+            rp_clans::cmd_duel(&self.state, &self.state.bot, &msg, &duel_args).await;
             return;
         }
         if lower == "клан" || lower.starts_with("клан ") {

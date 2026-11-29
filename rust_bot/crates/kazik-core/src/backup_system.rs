@@ -96,6 +96,7 @@ pub async fn backup_database(state: &AppState) -> Result<String, String> {
 }
 
 async fn backup_database_with_prefix(state: &AppState, prefix: &str) -> Result<String, String> {
+    let _ = state.user_mgr.flush_user_data_blocking().await;
     let now_ts = now_secs() as i64;
     let dt_str = Utc
         .timestamp_opt(now_ts, 0)
@@ -210,20 +211,25 @@ pub async fn restore_database(state: &AppState, backup_id: &str) -> Result<(), S
             let existing = state.db.list_collection(&col_path).await.unwrap_or_default();
 
             for (doc_id, fields) in &target_docs {
-                let _ = state
+                if let Err(e) = state
                     .db
                     .set_doc(&format!("{col_path}/{doc_id}"), fields.clone(), false)
-                    .await;
+                    .await
+                {
+                    error!("Restore set_doc failed for {col_path}/{doc_id}: {e}");
+                }
             }
             for (old_id, _) in existing {
                 if !target_docs.contains_key(&old_id) {
-                    let _ = state.db.delete_doc(&format!("{col_path}/{old_id}")).await;
+                    if let Err(e) = state.db.delete_doc(&format!("{col_path}/{old_id}")).await {
+                        error!("Restore delete_doc failed for {col_path}/{old_id}: {e}");
+                    }
                 }
             }
         }
     }
 
-    state.user_mgr.clear_user_cache_safely().await;
+    state.user_mgr.discard_user_cache().await;
     state.bank_cache.clear();
     info!("Database restored from {backup_id}");
     Ok(())
