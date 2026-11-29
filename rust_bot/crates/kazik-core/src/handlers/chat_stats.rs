@@ -56,23 +56,42 @@ pub async fn flush_stats_now(state: &AppState) {
         };
         let (chat_id, user_id) = key;
         let path = format!("chats/{chat_id}/stats/{user_id}");
-        let mut doc = state
-            .db
-            .get_doc(&path)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| json!({}));
+        let mut doc = match state.db.get_doc(&path).await {
+            Ok(Some(d)) => d,
+            Ok(None) => json!({}),
+            Err(e) => {
+                // Re-queue delta so we never overwrite existing stats with zeros on DB error.
+                state
+                    .chat_stats_batch
+                    .entry(key)
+                    .and_modify(|existing| {
+                        existing.week_inc += delta.week_inc;
+                        existing.all_time_inc += delta.all_time_inc;
+                    })
+                    .or_insert(delta);
+                error!("Error reading chat stats for {chat_id}:{user_id} (re-queued): {e}");
+                break;
+            }
+        };
         let prev_week = doc.get("week").and_then(|v| v.as_i64()).unwrap_or(0);
         let prev_all = doc.get("all_time").and_then(|v| v.as_i64()).unwrap_or(0);
-        doc["full_name"] = json!(delta.full_name);
+        doc["full_name"] = json!(delta.full_name.clone());
         doc["week"] = json!(prev_week + delta.week_inc);
         doc["all_time"] = json!(prev_all + delta.all_time_inc);
         if doc.get("join_date").and_then(|v| v.as_i64()).is_none() {
             doc["join_date"] = json!(now_ts);
         }
         if let Err(e) = state.db.set_doc(&path, doc, true).await {
-            error!("Error flushing chat stats for {chat_id}:{user_id}: {e}");
+            state
+                .chat_stats_batch
+                .entry(key)
+                .and_modify(|existing| {
+                    existing.week_inc += delta.week_inc;
+                    existing.all_time_inc += delta.all_time_inc;
+                })
+                .or_insert(delta);
+            error!("Error flushing chat stats for {chat_id}:{user_id} (re-queued): {e}");
+            break;
         }
     }
 }
@@ -80,7 +99,7 @@ pub async fn flush_stats_now(state: &AppState) {
 pub async fn flush_stats_task(state: Arc<AppState>) {
     info!("📊 Chat stats flush worker started.");
     loop {
-        tokio::time::sleep(Duration::from_secs(60)).await;
+        tokio::time::sleep(Duration::from_secs(300)).await;
         flush_stats_now(&state).await;
     }
 }

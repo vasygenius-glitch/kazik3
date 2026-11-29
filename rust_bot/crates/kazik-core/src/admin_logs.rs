@@ -1,5 +1,6 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kazik_db::user_manager::now_secs;
 use kazik_tg::SendMessageParams;
@@ -11,6 +12,7 @@ use crate::state::AppState;
 use crate::utils::format_spaces;
 
 pub const NEGATIVE_BALANCE_ALERT_THRESHOLD: i64 = -500_000;
+static PENDING_ALERTS: AtomicBool = AtomicBool::new(true);
 
 pub async fn log_transaction(
     state: &AppState,
@@ -74,20 +76,31 @@ pub async fn check_balance_alert(
         .await
     {
         error!("Failed to queue alert: {e}");
+    } else {
+        PENDING_ALERTS.store(true, Ordering::Relaxed);
     }
 }
 
 pub async fn admin_alert_worker(state: Arc<AppState>) {
     info!("🛡️ Admin Alert Worker started.");
+    let mut last_full_poll = Instant::now() - Duration::from_secs(1800);
     loop {
-        tokio::time::sleep(Duration::from_secs(10)).await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let has_pending = PENDING_ALERTS.load(Ordering::Relaxed);
+        let periodic_due = last_full_poll.elapsed() >= Duration::from_secs(1800);
+        if !has_pending && !periodic_due {
+            continue;
+        }
         let Ok(docs) = state.db.list_collection("admin_alerts").await else {
             continue;
         };
+        last_full_poll = Instant::now();
+        let mut had_unsent = false;
         for (doc_id, data) in docs {
             if data.get("sent").and_then(|v| v.as_bool()).unwrap_or(false) {
                 continue;
             }
+            had_unsent = true;
             let a_type = data.get("type").and_then(|v| v.as_str()).unwrap_or("");
             let msg_text = if a_type == "negative_balance" {
                 let cid = data.get("chat_id").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -125,6 +138,9 @@ pub async fn admin_alert_worker(state: Arc<AppState>) {
                 .db
                 .update_doc(&format!("admin_alerts/{doc_id}"), fields)
                 .await;
+        }
+        if !had_unsent {
+            PENDING_ALERTS.store(false, Ordering::Relaxed);
         }
     }
 }

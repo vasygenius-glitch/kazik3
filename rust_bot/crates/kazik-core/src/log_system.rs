@@ -79,10 +79,16 @@ pub async fn get_log_chat_id(state: &AppState) -> Option<i64> {
             return Some(cid);
         }
     }
-    if let Ok(Some(doc)) = state.db.get_doc("bot_settings/logchat").await {
-        if let Some(cid) = doc.get("chat_id").and_then(|v| v.as_i64()) {
-            *state.log_chat_id_cache.lock().await = Some(cid);
-            return Some(cid);
+    match state.db.get_doc("bot_settings/logchat").await {
+        Ok(Some(doc)) => {
+            if let Some(cid) = doc.get("chat_id").and_then(|v| v.as_i64()) {
+                *state.log_chat_id_cache.lock().await = Some(cid);
+                return Some(cid);
+            }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            warn!("get_log_chat_id DB error: {e}");
         }
     }
     None

@@ -8,7 +8,7 @@ use tracing::warn;
 use crate::escape::escape_html;
 use crate::state::AppState;
 
-const SPY_CACHE_TTL_SECS: f64 = 60.0;
+const SPY_CACHE_TTL_SECS: f64 = 300.0;
 
 #[derive(Default, Clone)]
 pub struct SpyCacheState {
