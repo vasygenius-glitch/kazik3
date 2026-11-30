@@ -13,11 +13,11 @@ use tracing::{debug, error, warn};
 
 use crate::backend::Database;
 
-pub const CACHE_TTL: f64 = 300.0;
-pub const MAX_CACHE_SIZE: usize = 1000;
+pub const CACHE_TTL: f64 = 3600.0;
+pub const MAX_CACHE_SIZE: usize = 3000;
 pub const FLUSH_BATCH_SIZE: usize = 100;
-pub const FLUSH_INTERVAL: f64 = 15.0;
-pub const LOCK_CLEANUP_THRESHOLD: usize = 2000;
+pub const FLUSH_INTERVAL: f64 = 20.0;
+pub const LOCK_CLEANUP_THRESHOLD: usize = 4000;
 
 pub const LARGE_TX_THRESHOLD: i64 = 500_000;
 pub const DEFAULT_START_BALANCE: i64 = 500;
@@ -83,6 +83,7 @@ pub struct UserManager {
     dirty_overflow: DashMap<UserKey, CacheEntry>,
     rev_counter: AtomicU64,
     username_index: DashMap<(i64, String), i64>,
+    username_miss_cache: DashMap<(i64, String), f64>,
     dirty: DashSet<UserKey>,
     locks: DashMap<UserKey, Arc<Mutex<()>>>,
     flush_lock: Mutex<()>,
@@ -100,6 +101,7 @@ impl UserManager {
             dirty_overflow: DashMap::new(),
             rev_counter: AtomicU64::new(1),
             username_index: DashMap::new(),
+            username_miss_cache: DashMap::new(),
             dirty: DashSet::new(),
             locks: DashMap::new(),
             flush_lock: Mutex::new(()),
@@ -353,8 +355,11 @@ impl UserManager {
         }
 
         if let Some(uname) = data.get("username").and_then(|v| v.as_str()) {
-            self.username_index
-                .insert((key.0, uname.to_lowercase()), key.1);
+            let lower = uname.trim_start_matches('@').to_lowercase();
+            if !lower.is_empty() {
+                self.username_index.insert((key.0, lower.clone()), key.1);
+                self.username_miss_cache.remove(&(key.0, lower));
+            }
         }
 
         let rev = self.rev_counter.fetch_add(1, Ordering::Relaxed);
@@ -401,6 +406,7 @@ impl UserManager {
         cache.clear();
         self.dirty_overflow.clear();
         self.username_index.clear();
+        self.username_miss_cache.clear();
         self.dirty.clear();
     }
 
@@ -481,25 +487,26 @@ impl UserManager {
         let keys: Vec<UserKey> = self.dirty.iter().map(|r| *r).collect();
         let mut quota_hit = false;
 
-        for chunk in keys.chunks(FLUSH_BATCH_SIZE) {
+        'flush_outer: for chunk in keys.chunks(FLUSH_BATCH_SIZE) {
             for &key in chunk {
                 let lock = self.get_user_lock(key.0, key.1);
                 let _guard = lock.lock().await;
                 if let Err(e) = self.flush_single_user_locked(key).await {
                     let msg = e.to_string();
+                    self.dirty.insert(key);
                     if msg.contains("429")
                         || msg.contains("Quota exceeded")
                         || msg.contains("RESOURCE_EXHAUSTED")
                     {
                         quota_hit = true;
                         warn!(
-                            "Firestore quota (429) exceeded for {:?}; keeping in RAM",
+                            "Firestore quota (429) exceeded for {:?}; keeping in RAM and pausing flush",
                             key
                         );
+                        break 'flush_outer;
                     } else {
                         error!("Failed flushing user {:?}: {}", key, msg);
                     }
-                    self.dirty.insert(key);
                 }
             }
         }
@@ -533,7 +540,7 @@ impl UserManager {
             tokio::time::sleep(Duration::from_secs_f64(backoff)).await;
             let quota_hit = self.flush_user_data().await;
             if quota_hit {
-                backoff = (backoff * 2.0).min(120.0);
+                backoff = (backoff * 2.0).min(600.0);
                 warn!(
                     "Quota hit; increasing flush interval to {:.0}s",
                     backoff
@@ -787,18 +794,38 @@ impl UserManager {
                 return Some(*entry);
             }
         }
+        let now = now_secs();
+        if let Some(ts) = self.username_miss_cache.get(&(chat_id, clean.clone())) {
+            if now - *ts < 120.0 {
+                return None;
+            }
+        }
         let col = format!("chats/{chat_id}/users");
         if let Ok(docs) = self.db.list_collection(&col).await {
+            let mut matched = None;
             for (doc_id, data) in docs {
                 if let Some(uname) = data.get("username").and_then(|v| v.as_str()) {
-                    if uname.trim_start_matches('@').to_lowercase() == clean {
+                    let u_clean = uname.trim().trim_start_matches('@').to_lowercase();
+                    if !u_clean.is_empty() {
                         if let Ok(uid) = doc_id.parse::<i64>() {
-                            self.username_index.insert((chat_id, clean), uid);
-                            return Some(uid);
+                            self.username_index.insert((chat_id, u_clean.clone()), uid);
+                            if u_clean == clean {
+                                matched = Some(uid);
+                            }
                         }
                     }
                 }
             }
+            if matched.is_some() {
+                self.username_miss_cache.remove(&(chat_id, clean));
+                return matched;
+            }
+            if self.username_miss_cache.len() > 2000 {
+                self.username_miss_cache.clear();
+            }
+            self.username_miss_cache.insert((chat_id, clean), now);
+        } else {
+            self.username_miss_cache.insert((chat_id, clean), now);
         }
         None
     }

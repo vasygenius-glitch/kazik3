@@ -570,23 +570,40 @@ pub async fn cmd_bonus(state: &AppState, bot: &BotClient, message: &Message) {
 
 async fn fetch_active_lobby_type(state: &AppState, chat_id: i64, user_id: i64, now: f64) -> String {
     let eff_cid = state.user_mgr.resolve_chat_id(chat_id, user_id);
-    let path = format!("chats/{eff_cid}/banks");
-    if let Ok(active) = state.db.query_gt(&path, "lobby_until", now).await {
-        for (_, b) in active {
-            let blacklisted = b
-                .get("lobby_blacklist")
-                .and_then(|v| v.as_array())
-                .is_some_and(|arr| arr.iter().any(|x| x.as_i64() == Some(user_id)));
-            if blacklisted {
-                continue;
+    let cache_key = format!("active_lobbies_{eff_cid}");
+    let active_banks: Vec<Value> = if let Some(cached) = state.cache.get(&cache_key) {
+        cached.as_array().cloned().unwrap_or_default()
+    } else {
+        let path = format!("chats/{eff_cid}/banks");
+        match state.db.query_gt(&path, "lobby_until", now).await {
+            Ok(active) => {
+                let arr: Vec<Value> = active.into_iter().map(|(_, b)| b).collect();
+                state
+                    .cache
+                    .set(cache_key, Value::Array(arr.clone()), Some(60.0));
+                arr
             }
-            let ltype = b
-                .get("lobby_type")
-                .and_then(|v| v.as_str())
-                .unwrap_or("golden");
-            if matches!(ltype, "golden" | "tax" | "work" | "crime") {
-                return ltype.to_string();
-            }
+            Err(_) => Vec::new(),
+        }
+    };
+    for b in active_banks {
+        let until = b.get("lobby_until").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        if until <= now {
+            continue;
+        }
+        let blacklisted = b
+            .get("lobby_blacklist")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| arr.iter().any(|x| x.as_i64() == Some(user_id)));
+        if blacklisted {
+            continue;
+        }
+        let ltype = b
+            .get("lobby_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("golden");
+        if matches!(ltype, "golden" | "tax" | "work" | "crime") {
+            return ltype.to_string();
         }
     }
     "none".to_string()

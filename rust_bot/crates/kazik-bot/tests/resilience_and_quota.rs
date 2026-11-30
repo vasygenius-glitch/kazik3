@@ -18,6 +18,9 @@ struct DbMetrics {
     total_gets: AtomicUsize,
     total_sets: AtomicUsize,
     list_chats: AtomicUsize,
+    user_list_queries: AtomicUsize,
+    top_queries: AtomicUsize,
+    stats_gets: AtomicUsize,
     user_mapping_gets: AtomicUsize,
     user_mapping_sets: AtomicUsize,
     whitelist_gets: AtomicUsize,
@@ -52,6 +55,9 @@ impl InstrumentedDb {
 impl Database for InstrumentedDb {
     async fn get_doc(&self, path: &str) -> Result<Option<Value>> {
         self.metrics.total_gets.fetch_add(1, Ordering::Relaxed);
+        if path.contains("/stats/") {
+            self.metrics.stats_gets.fetch_add(1, Ordering::Relaxed);
+        }
         if path.starts_with("user_mappings/") {
             self.metrics
                 .user_mapping_gets
@@ -97,6 +103,8 @@ impl Database for InstrumentedDb {
     async fn list_collection(&self, col_path: &str) -> Result<Vec<(String, Value)>> {
         if col_path == "chats" {
             self.metrics.list_chats.fetch_add(1, Ordering::Relaxed);
+        } else if col_path.ends_with("/users") {
+            self.metrics.user_list_queries.fetch_add(1, Ordering::Relaxed);
         }
         if self.fail_429.load(Ordering::SeqCst) {
             return Err(Self::err_429("LIST", col_path));
@@ -122,6 +130,7 @@ impl Database for InstrumentedDb {
         field: &str,
         limit: usize,
     ) -> Result<Vec<(String, Value)>> {
+        self.metrics.top_queries.fetch_add(1, Ordering::Relaxed);
         if self.fail_429.load(Ordering::SeqCst) {
             return Err(Self::err_429("QUERY_TOP", col_path));
         }
@@ -511,4 +520,83 @@ async fn e2e_prod_log_commands_and_admin_db_sc_callback() {
 
     click_ui_cb(&http, &base_url, creator_id, creator_id, admin_mid, "db_sc_0").await;
     wait_bot_contains(&http, &base_url, creator_id, "1/2").await;
+}
+
+#[tokio::test]
+async fn quota_caching_prevents_repeated_scans_and_429_stops_flush() {
+    let dir = tempfile::tempdir().unwrap();
+    let local_db = LocalJsonDb::open(dir.path().join("quota_cache_db.json")).unwrap();
+    let db = Arc::new(InstrumentedDb::new(Arc::new(local_db)));
+
+    let chat_id = -1002321279920_i64;
+    db.inner
+        .set_doc(
+            "bot_settings/whitelist",
+            json!({ "allowed_chats": { "-1002321279920": "Main Chat" } }),
+            false,
+        )
+        .await
+        .unwrap();
+    db.inner
+        .set_doc(
+            "chats/-1002321279920/users/555",
+            json!({
+                "full_name": "Worker",
+                "escort_count": 3,
+                "balance": 1000
+            }),
+            false,
+        )
+        .await
+        .unwrap();
+
+    let (base_url, state, http) =
+        setup_test_bot("123456:QUOTA_CACHE_TOKEN", Arc::clone(&db), false).await;
+
+    // 1. Repeat "топ путан" 4 times -> only 1 query_top_desc and 0 full users list_collection
+    for _ in 0..4 {
+        send_ui_msg(&http, &base_url, chat_id, 555, "топ путан").await;
+        wait_bot_contains(&http, &base_url, chat_id, "ТОП-10 ПУТАН ЧАТА").await;
+    }
+    assert_eq!(db.metrics.user_list_queries.load(Ordering::Relaxed), 0);
+    assert_eq!(db.metrics.top_queries.load(Ordering::Relaxed), 1);
+
+    // 2. Evict top_escort cache & simulate 429 -> friendly error without raw JSON leak
+    state.cache.delete(&format!("top_escort_list_{chat_id}"));
+    db.set_fail_429(true);
+    send_ui_msg(&http, &base_url, chat_id, 555, "топ путан").await;
+    wait_bot_contains(&http, &base_url, chat_id, "лимит запросов Firestore").await;
+    db.set_fail_429(false);
+
+    // 3. Multi-round flush_stats_now reuses chat_stats_cache -> only 1 initial stats GET
+    for _ in 0..3 {
+        record_chat_message(&state, chat_id, 555, "Worker", false);
+        flush_stats_now(&state).await;
+    }
+    assert_eq!(
+        db.metrics.stats_gets.load(Ordering::Relaxed),
+        1,
+        "Stats cache must eliminate repeated get_doc reads across flushes"
+    );
+
+    // 4. When 429 occurs, flush_user_data stops on the first failure instead of spamming all dirty users
+    let _ = state.user_mgr.flush_user_data().await;
+    for uid in 901_i64..=905 {
+        state
+            .user_mgr
+            .set_in_cache(chat_id, uid, json!({ "balance": 100 }))
+            .await;
+        state.user_mgr.mark_dirty(chat_id, uid);
+    }
+    let sets_before = db.metrics.total_sets.load(Ordering::Relaxed);
+    db.set_fail_429(true);
+    let hit = state.user_mgr.flush_user_data().await;
+    let sets_after = db.metrics.total_sets.load(Ordering::Relaxed);
+    assert!(hit);
+    assert_eq!(
+        sets_after - sets_before,
+        1,
+        "Flush must abort immediately after first 429 instead of firing all dirty writes"
+    );
+    assert_eq!(state.user_mgr.dirty_len(), 5);
 }

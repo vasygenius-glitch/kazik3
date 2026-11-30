@@ -1046,6 +1046,37 @@ fn bank_stats_kb(banker_id: i64) -> InlineKeyboardMarkup {
         .as_markup()
 }
 
+async fn cached_bank_users_snapshot(state: &AppState, chat_id: i64) -> Vec<(String, Value)> {
+    let cache_key = format!("bank_chat_users_{chat_id}");
+    if let Some(cached) = state.cache.get(&cache_key) {
+        if let Some(arr) = cached.as_array() {
+            return arr
+                .iter()
+                .filter_map(|item| {
+                    let uid = item.get("uid")?.as_str()?.to_string();
+                    let val = item.get("u")?.clone();
+                    Some((uid, val))
+                })
+                .collect();
+        }
+    }
+    let docs = state
+        .db
+        .list_collection(&format!("chats/{chat_id}/users"))
+        .await
+        .unwrap_or_default();
+    if !docs.is_empty() {
+        let arr: Vec<Value> = docs
+            .iter()
+            .map(|(uid, u)| json!({ "uid": uid, "u": u }))
+            .collect();
+        state
+            .cache
+            .set(cache_key, Value::Array(arr), Some(120.0));
+    }
+    docs
+}
+
 async fn generate_bank_main_stats(
     state: &AppState,
     chat_id: i64,
@@ -1074,11 +1105,7 @@ async fn generate_bank_main_stats(
         }
     }
 
-    let users_docs = state
-        .db
-        .list_collection(&format!("chats/{chat_id}/users"))
-        .await
-        .unwrap_or_default();
+    let users_docs = cached_bank_users_snapshot(state, chat_id).await;
     let mut total_deposits = 0_i64;
     let mut total_depositors = 0_i64;
     let mut total_loans_given = 0_i64;
@@ -1447,11 +1474,7 @@ pub async fn cb_bank_stats(state: &AppState, bot: &BotClient, cb: &CallbackQuery
             let _ = bot.answer_callback_query(&cb.id, None, false).await;
         }
         "deps" => {
-            let users = state
-                .db
-                .list_collection(&format!("chats/{chat_id}/users"))
-                .await
-                .unwrap_or_default();
+            let users = cached_bank_users_snapshot(state, chat_id).await;
             let mut depositors: Vec<(String, i64)> = users
                 .into_iter()
                 .filter_map(|(_, u)| {
@@ -1484,11 +1507,7 @@ pub async fn cb_bank_stats(state: &AppState, bot: &BotClient, cb: &CallbackQuery
             let _ = bot.answer_callback_query(&cb.id, None, false).await;
         }
         "loans" => {
-            let users = state
-                .db
-                .list_collection(&format!("chats/{chat_id}/users"))
-                .await
-                .unwrap_or_default();
+            let users = cached_bank_users_snapshot(state, chat_id).await;
             let prefix = format!("bank_{banker_id}_");
             let mut debtors: Vec<(String, i64)> = users
                 .into_iter()

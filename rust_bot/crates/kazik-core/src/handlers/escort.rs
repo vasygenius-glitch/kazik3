@@ -353,41 +353,91 @@ pub async fn cb_escort(state: &AppState, bot: &BotClient, cb: &CallbackQuery) {
         }
     }
 
+    state.cache.delete(&format!("top_escort_list_{chat_id}"));
     let _ = bot
         .edit_message_text(EditMessageTextParams::new(chat_id, msg.message_id, result_msg))
         .await;
     let _ = bot.answer_callback_query(&cb.id, None, false).await;
 }
 
+fn is_quota_error_msg(err: &str) -> bool {
+    err.contains("429") || err.contains("Quota exceeded") || err.contains("RESOURCE_EXHAUSTED")
+}
+
 pub async fn cmd_top_escort(state: &AppState, bot: &BotClient, message: &Message) {
     let chat_id = message.chat.id;
-    let docs = match state.db.list_collection(&format!("chats/{chat_id}/users")).await {
-        Ok(d) => d,
-        Err(e) => {
-            let _ = bot
-                .send_html(chat_id, format!("❌ Ошибка базы данных: {}", escape_html(&e.to_string())))
-                .await;
-            return;
-        }
-    };
-    let mut top: Vec<(String, i64)> = docs
-        .into_iter()
-        .filter_map(|(_, data)| {
-            let cnt = data.get("escort_count").and_then(|v| v.as_i64()).unwrap_or(0);
-            let hide = data.get("hide_in_top").and_then(|v| v.as_bool()).unwrap_or(false);
-            let banned = data.get("is_banned").and_then(|v| v.as_bool()).unwrap_or(false);
-            if cnt > 0 && !hide && !banned {
-                Some((
-                    escape_html(data.get("full_name").and_then(|v| v.as_str()).unwrap_or("Инкогнито")),
-                    cnt,
-                ))
-            } else {
-                None
+    let cache_key = format!("top_escort_list_{chat_id}");
+    let top: Vec<(String, i64)> = if let Some(cached) = state.cache.get(&cache_key) {
+        cached
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let name = item.get("name")?.as_str()?.to_string();
+                        let cnt = item.get("cnt")?.as_i64()?;
+                        Some((name, cnt))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        let col_path = format!("chats/{chat_id}/users");
+        let docs = match state.db.query_top_desc(&col_path, "escort_count", 25).await {
+            Ok(d) => d,
+            Err(e) => {
+                let err_str = e.to_string();
+                if is_quota_error_msg(&err_str) {
+                    let _ = bot
+                        .send_html(
+                            chat_id,
+                            "⏳ База данных временно перегружена (лимит запросов Firestore). Попробуйте позже.",
+                        )
+                        .await;
+                    return;
+                }
+                match state.db.list_collection(&col_path).await {
+                    Ok(d) => d,
+                    Err(e2) => {
+                        let err2 = e2.to_string();
+                        let text = if is_quota_error_msg(&err2) {
+                            "⏳ База данных временно перегружена (лимит запросов Firestore). Попробуйте позже.".to_string()
+                        } else {
+                            format!("❌ Ошибка базы данных: {}", escape_html(&err2))
+                        };
+                        let _ = bot.send_html(chat_id, text).await;
+                        return;
+                    }
+                }
             }
-        })
-        .collect();
-    top.sort_by(|a, b| b.1.cmp(&a.1));
-    top.truncate(10);
+        };
+        let mut parsed: Vec<(String, i64)> = docs
+            .into_iter()
+            .filter_map(|(_, data)| {
+                let cnt = data.get("escort_count").and_then(|v| v.as_i64()).unwrap_or(0);
+                let hide = data.get("hide_in_top").and_then(|v| v.as_bool()).unwrap_or(false);
+                let banned = data.get("is_banned").and_then(|v| v.as_bool()).unwrap_or(false);
+                if cnt > 0 && !hide && !banned {
+                    Some((
+                        escape_html(data.get("full_name").and_then(|v| v.as_str()).unwrap_or("Инкогнито")),
+                        cnt,
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        parsed.sort_by(|a, b| b.1.cmp(&a.1));
+        parsed.truncate(10);
+
+        let cache_val: Vec<serde_json::Value> = parsed
+            .iter()
+            .map(|(n, c)| serde_json::json!({ "name": n, "cnt": c }))
+            .collect();
+        state
+            .cache
+            .set(cache_key, serde_json::Value::Array(cache_val), Some(300.0));
+        parsed
+    };
 
     if top.is_empty() {
         let _ = bot

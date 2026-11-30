@@ -17,7 +17,9 @@ use crate::state::AppState;
 use crate::utils::check_maintenance;
 
 const BACKUP_COLLECTION: &str = "backups";
-const BACKUP_INTERVAL_SECONDS: f64 = 86_400.0;
+const BACKUP_INTERVAL_LOCAL_SECS: f64 = 86_400.0;
+const BACKUP_INTERVAL_REMOTE_SECS: f64 = 259_200.0; // Every 3 days on Firestore to preserve Spark quota
+const BACKUP_FAILURE_COOLDOWN_SECS: f64 = 86_400.0;
 const RETENTION_DAYS: i64 = 7;
 const MAX_PAYLOAD_LEN: usize = 950_000;
 const MAX_DECODED_BYTES: usize = 50 * 1024 * 1024;
@@ -105,9 +107,17 @@ async fn backup_database_with_prefix(state: &AppState, prefix: &str) -> Result<S
         .unwrap_or_else(|| now_ts.to_string());
 
     let mut chat_ids: BTreeSet<String> = BTreeSet::new();
-    if let Ok(chats_docs) = state.db.list_collection("chats").await {
-        for (cid, _) in chats_docs {
-            chat_ids.insert(cid);
+    match state.db.list_collection("chats").await {
+        Ok(chats_docs) => {
+            for (cid, _) in chats_docs {
+                chat_ids.insert(cid);
+            }
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("429") || msg.contains("Quota exceeded") || msg.contains("RESOURCE_EXHAUSTED") {
+                return Err(format!("Firestore quota exceeded while listing chats: {msg}"));
+            }
         }
     }
     let wl = state.get_whitelist(false).await;
@@ -120,9 +130,17 @@ async fn backup_database_with_prefix(state: &AppState, prefix: &str) -> Result<S
         let mut sec_map = Map::new();
         for sec in ALLOWED_TOP_SECTIONS {
             let mut docs_map = Map::new();
-            if let Ok(docs) = state.db.list_collection(&format!("chats/{cid}/{sec}")).await {
-                for (doc_id, val) in docs {
-                    docs_map.insert(doc_id, val);
+            match state.db.list_collection(&format!("chats/{cid}/{sec}")).await {
+                Ok(docs) => {
+                    for (doc_id, val) in docs {
+                        docs_map.insert(doc_id, val);
+                    }
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    if msg.contains("429") || msg.contains("Quota exceeded") || msg.contains("RESOURCE_EXHAUSTED") {
+                        return Err(format!("Firestore quota exceeded at chats/{cid}/{sec}: {msg}"));
+                    }
                 }
             }
             sec_map.insert((*sec).to_string(), Value::Object(docs_map));
@@ -237,18 +255,36 @@ pub async fn restore_database(state: &AppState, backup_id: &str) -> Result<(), S
 
 pub async fn backup_database_task(state: Arc<AppState>) {
     info!("💾 Automatic database backup worker started.");
-    tokio::time::sleep(Duration::from_secs(300)).await;
+    let startup_wait = if state.db.is_local() { 300 } else { 1800 };
+    tokio::time::sleep(Duration::from_secs(startup_wait)).await;
+    let mut last_failure_at: f64 = 0.0;
     loop {
-        if let Ok(backups) = state.db.list_collection(BACKUP_COLLECTION).await {
-            let latest = backups
-                .iter()
-                .filter_map(|(_, d)| d.get("timestamp").and_then(|v| v.as_f64()))
-                .fold(0.0_f64, f64::max);
-            if now_secs() - latest >= BACKUP_INTERVAL_SECONDS {
-                match backup_database(&state).await {
-                    Ok(id) => info!("Auto backup created: {id}"),
-                    Err(e) => error!("Auto backup failed: {e}"),
+        let min_interval = if state.db.is_local() {
+            BACKUP_INTERVAL_LOCAL_SECS
+        } else {
+            BACKUP_INTERVAL_REMOTE_SECS
+        };
+        let now = now_secs();
+        if last_failure_at == 0.0 || now - last_failure_at >= BACKUP_FAILURE_COOLDOWN_SECS {
+            if let Ok(backups) = state.db.list_collection(BACKUP_COLLECTION).await {
+                let latest = backups
+                    .iter()
+                    .filter_map(|(_, d)| d.get("timestamp").and_then(|v| v.as_f64()))
+                    .fold(0.0_f64, f64::max);
+                if now - latest >= min_interval {
+                    match backup_database(&state).await {
+                        Ok(id) => {
+                            last_failure_at = 0.0;
+                            info!("Auto backup created: {id}");
+                        }
+                        Err(e) => {
+                            last_failure_at = now_secs();
+                            error!("Auto backup skipped/failed (cooling down 24h): {e}");
+                        }
+                    }
                 }
+            } else {
+                last_failure_at = now_secs();
             }
         }
         tokio::time::sleep(Duration::from_secs(21_600)).await;

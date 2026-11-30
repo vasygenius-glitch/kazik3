@@ -56,21 +56,25 @@ pub async fn flush_stats_now(state: &AppState) {
         };
         let (chat_id, user_id) = key;
         let path = format!("chats/{chat_id}/stats/{user_id}");
-        let mut doc = match state.db.get_doc(&path).await {
-            Ok(Some(d)) => d,
-            Ok(None) => json!({}),
-            Err(e) => {
-                // Re-queue delta so we never overwrite existing stats with zeros on DB error.
-                state
-                    .chat_stats_batch
-                    .entry(key)
-                    .and_modify(|existing| {
-                        existing.week_inc += delta.week_inc;
-                        existing.all_time_inc += delta.all_time_inc;
-                    })
-                    .or_insert(delta);
-                error!("Error reading chat stats for {chat_id}:{user_id} (re-queued): {e}");
-                break;
+        let mut doc = if let Some(cached) = state.chat_stats_cache.get(&key) {
+            cached.value().clone()
+        } else {
+            match state.db.get_doc(&path).await {
+                Ok(Some(d)) => d,
+                Ok(None) => json!({}),
+                Err(e) => {
+                    // Re-queue delta so we never overwrite existing stats with zeros on DB error.
+                    state
+                        .chat_stats_batch
+                        .entry(key)
+                        .and_modify(|existing| {
+                            existing.week_inc += delta.week_inc;
+                            existing.all_time_inc += delta.all_time_inc;
+                        })
+                        .or_insert(delta);
+                    error!("Error reading chat stats for {chat_id}:{user_id} (re-queued): {e}");
+                    break;
+                }
             }
         };
         let prev_week = doc.get("week").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -81,7 +85,7 @@ pub async fn flush_stats_now(state: &AppState) {
         if doc.get("join_date").and_then(|v| v.as_i64()).is_none() {
             doc["join_date"] = json!(now_ts);
         }
-        if let Err(e) = state.db.set_doc(&path, doc, true).await {
+        if let Err(e) = state.db.set_doc(&path, doc.clone(), true).await {
             state
                 .chat_stats_batch
                 .entry(key)
@@ -93,13 +97,17 @@ pub async fn flush_stats_now(state: &AppState) {
             error!("Error flushing chat stats for {chat_id}:{user_id} (re-queued): {e}");
             break;
         }
+        if state.chat_stats_cache.len() > 8000 {
+            state.chat_stats_cache.clear();
+        }
+        state.chat_stats_cache.insert(key, doc);
     }
 }
 
 pub async fn flush_stats_task(state: Arc<AppState>) {
     info!("📊 Chat stats flush worker started.");
     loop {
-        tokio::time::sleep(Duration::from_secs(300)).await;
+        tokio::time::sleep(Duration::from_secs(900)).await;
         flush_stats_now(&state).await;
     }
 }
@@ -120,12 +128,65 @@ pub async fn cmd_top(state: &AppState, bot: &BotClient, message: &Message, raw_a
         _ => ("all", "🏆 <b>Топ самых активных за ВСЁ ВРЕМЯ:</b>"),
     };
 
-    flush_stats_now(state).await;
-    let stats_docs = state
-        .db
-        .list_collection(&format!("chats/{chat_id}/stats"))
-        .await
-        .unwrap_or_default();
+    let stats_cache_key = format!("top_stats_docs_{chat_id}");
+    let mut stats_docs: Vec<(String, Value)> = if let Some(cached) = state.cache.get(&stats_cache_key)
+    {
+        cached
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let uid = item.get("uid")?.as_str()?.to_string();
+                        let val = item.get("doc")?.clone();
+                        Some((uid, val))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        let fetched = state
+            .db
+            .list_collection(&format!("chats/{chat_id}/stats"))
+            .await
+            .unwrap_or_default();
+        if !fetched.is_empty() {
+            let arr: Vec<Value> = fetched
+                .iter()
+                .map(|(uid, doc)| json!({ "uid": uid, "doc": doc }))
+                .collect();
+            state
+                .cache
+                .set(stats_cache_key, Value::Array(arr), Some(120.0));
+        }
+        fetched
+    };
+
+    // Overlay un-flushed in-memory deltas for this chat without hitting Firestore.
+    for entry in state.chat_stats_batch.iter() {
+        let (cid, uid) = *entry.key();
+        if cid != chat_id {
+            continue;
+        }
+        let delta = entry.value();
+        let uid_s = uid.to_string();
+        if let Some((_, doc)) = stats_docs.iter_mut().find(|(id, _)| *id == uid_s) {
+            let pw = doc.get("week").and_then(|v| v.as_i64()).unwrap_or(0);
+            let pa = doc.get("all_time").and_then(|v| v.as_i64()).unwrap_or(0);
+            doc["full_name"] = json!(delta.full_name.clone());
+            doc["week"] = json!(pw + delta.week_inc);
+            doc["all_time"] = json!(pa + delta.all_time_inc);
+        } else {
+            stats_docs.push((
+                uid_s,
+                json!({
+                    "full_name": delta.full_name.clone(),
+                    "week": delta.week_inc,
+                    "all_time": delta.all_time_inc,
+                    "join_date": now_secs() as i64,
+                }),
+            ));
+        }
+    }
 
     if stats_docs.is_empty() {
         let _ = bot
@@ -134,16 +195,33 @@ pub async fn cmd_top(state: &AppState, bot: &BotClient, message: &Message, raw_a
         return;
     }
 
-    let user_docs = state
-        .db
-        .list_collection(&format!("chats/{chat_id}/users"))
-        .await
-        .unwrap_or_default();
-    let hidden_users: HashSet<String> = user_docs
-        .into_iter()
-        .filter(|(_, d)| d.get("hide_in_top").and_then(|v| v.as_bool()).unwrap_or(false))
-        .map(|(uid, _)| uid)
-        .collect();
+    let hidden_cache_key = format!("top_hidden_users_{chat_id}");
+    let hidden_users: HashSet<String> = if let Some(cached) = state.cache.get(&hidden_cache_key) {
+        cached
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(ToString::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        let user_docs = state
+            .db
+            .list_collection(&format!("chats/{chat_id}/users"))
+            .await
+            .unwrap_or_default();
+        let hidden: Vec<String> = user_docs
+            .into_iter()
+            .filter(|(_, d)| d.get("hide_in_top").and_then(|v| v.as_bool()).unwrap_or(false))
+            .map(|(uid, _)| uid)
+            .collect();
+        let hidden_vals: Vec<Value> = hidden.iter().map(|s| json!(s)).collect();
+        state
+            .cache
+            .set(hidden_cache_key, Value::Array(hidden_vals), Some(300.0));
+        hidden.into_iter().collect()
+    };
 
     let mut entries: Vec<(String, Value)> = stats_docs
         .into_iter()
@@ -410,6 +488,11 @@ async fn process_weekly_top_reset(state: &AppState) {
             }
         }
         for (uid_str, _) in stats {
+            if let Ok(uid) = uid_str.parse::<i64>() {
+                if let Some(mut cached) = state.chat_stats_cache.get_mut(&(cid, uid)) {
+                    cached["week"] = json!(0);
+                }
+            }
             let mut fields = Map::new();
             fields.insert("week".into(), json!(0));
             let _ = state

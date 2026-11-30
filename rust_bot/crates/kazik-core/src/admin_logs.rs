@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use kazik_db::user_manager::now_secs;
 use kazik_tg::SendMessageParams;
@@ -83,18 +83,17 @@ pub async fn check_balance_alert(
 
 pub async fn admin_alert_worker(state: Arc<AppState>) {
     info!("🛡️ Admin Alert Worker started.");
-    let mut last_full_poll = Instant::now() - Duration::from_secs(1800);
+    let mut startup_checked = false;
     loop {
         tokio::time::sleep(Duration::from_secs(60)).await;
         let has_pending = PENDING_ALERTS.load(Ordering::Relaxed);
-        let periodic_due = last_full_poll.elapsed() >= Duration::from_secs(1800);
-        if !has_pending && !periodic_due {
+        if !has_pending && startup_checked {
             continue;
         }
+        startup_checked = true;
         let Ok(docs) = state.db.list_collection("admin_alerts").await else {
             continue;
         };
-        last_full_poll = Instant::now();
         let mut had_unsent = false;
         for (doc_id, data) in docs {
             if data.get("sent").and_then(|v| v.as_bool()).unwrap_or(false) {
