@@ -649,10 +649,9 @@ async fn test_banya_craft_concurrent_callbacks_no_dupe() {
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
 
-    assert_eq!(common_left, 0, "Exactly 3 starter items should be consumed once");
     assert!(
-        (0..=1).contains(&simple_crafted),
-        "Concurrent banya craft must produce at most 1 crafted dictor_simple from 3 starters, got {simple_crafted}"
+        matches!((common_left, simple_crafted), (0, 1) | (1, 0)),
+        "Concurrent banya craft must execute exactly once: expected (common_left=0, simple=1) on success or (common_left=1, simple=0) on 15% failure, got ({common_left}, {simple_crafted})"
     );
 }
 
